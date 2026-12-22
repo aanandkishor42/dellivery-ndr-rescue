@@ -38,3 +38,23 @@ Running log of what AI generated and what I (developer) reviewed/changed. (Per A
 **Notes:**
 - No real `.env` was created/edited by AI. `.env.example` contains placeholders only.
 - Unit tests run without a real database.
+
+## P2 — Deployed eval-hook skeleton (2026-12-22)
+
+**AI-generated (this session):**
+- Added env-flagged eval hook endpoints (`src/eval/routes.ts`) at exact paths:
+  - `POST /api/eval/conversations` -> reads `GET /v1/ndr?awb=...` from TMS using request `tms_api_key`, creates a FRESH conversation each call, chooses templated opening by real reason code (all 5) and `preferred_language` (`en`, `hi`, `hinglish`, `ta`).
+  - `POST /api/eval/conversations/{id}/messages` -> persists customer message and returns a placeholder structured reply (no TMS writes yet).
+- Added Postgres-backed repository (`src/db/pgRepo.ts`) implementing the P1 `ConversationRepo`/`HealthChecker` interfaces, plus an in-memory repo (`src/db/memoryRepo.ts`) for tests.
+- Updated `/healthz` to check DB and return 503 when DB is down.
+- Added JSON error handling (400 bad body, 404 unknown conversation/NDR, TMS 401/404 -> 4xx, TMS down/5xx/timeout -> 502) with no key or stack trace leakage.
+- Chose to keep `tms_api_key` **in memory for the request only** and persist only a SHA-256 hash as `tenant_key` for scoping; documented in README.
+- Added `render.yaml` (Dockerless Render web service, `npm run migrate && npm run start`, `/healthz` health check) and README with environment variable names only and free-tier keep-alive note.
+- Added tests (`tests/eval/routes.test.ts`) against the fault-injecting fake TMS covering fresh conversations, all 5x4 opening templates, message persistence, JSON errors, and DB-aware health check.
+
+**Human-reviewed/changed:**
+- User should verify Render/Neon env setup, API-key-in-memory-only choice, and opening templates before P3/P4.
+
+**Notes:**
+- No real `.env` was read, printed, created, or edited by AI.
+- Unit tests do not need a real database.

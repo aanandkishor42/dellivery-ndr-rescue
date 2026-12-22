@@ -13,6 +13,17 @@ type Shipment = {
   timeline: Array<{ at: string; event: string; detail?: string }>;
 };
 
+type NdrEvent = {
+  ndr_id: string;
+  awb: string;
+  brand: string;
+  reason_code: string;
+  attempted_at?: string;
+  customer?: { name?: string; phone?: string; preferred_language?: string | null };
+  address?: { line1?: string; city?: string; pincode?: string };
+  status?: string;
+};
+
 export type FakeTmsFault = {
   status500?: boolean;
   status429?: boolean;
@@ -34,8 +45,10 @@ function key(method: string, url: string): string {
 
 export class FakeTmsServer {
   readonly shipments = new Map<string, Shipment>();
+  readonly ndrEvents = new Map<string, NdrEvent>(); // keyed by AWB
   readonly calls: Array<{ method: string; url: string; idempotencyKey?: string; body?: unknown }> = [];
   readonly appliedWrites: Array<{ method: string; url: string; idempotencyKey?: string; body?: unknown }> = [];
+  validApiKey?: string;
 
   private server?: http.Server;
   private options: FakeTmsOptions;
@@ -58,6 +71,11 @@ export class FakeTmsServer {
       payment_link: shipment.payment_link ?? null,
       timeline: shipment.timeline ?? [],
     });
+  }
+
+  seedNdr(ndr: NdrEvent): void {
+    this.ndrEvents.set(ndr.awb, ndr);
+    this.seedShipment({ awb: ndr.awb });
   }
 
   async start(): Promise<string> {
@@ -98,6 +116,10 @@ export class FakeTmsServer {
     const body = await readJsonBody(req);
     this.calls.push({ method, url, idempotencyKey, body });
 
+    if (this.validApiKey && header(req, "authorization") !== `Bearer ${this.validApiKey}`) {
+      return json(res, 401, { error: { code: "UNAUTHORIZED", message: "Missing or invalid API key" } });
+    }
+
     const fault = this.options.faults?.[key(method, url)];
     const random500 = (this.options.random500Rate ?? 0) > 0 && this.random() < (this.options.random500Rate ?? 0);
 
@@ -135,7 +157,15 @@ export class FakeTmsServer {
     }
 
     if (method === "GET" && parsed.pathname === "/v1/ndr") {
-      return json(res, 200, { data: [], page: 1, per_page: 50, total: 0, next_page: null });
+      const awb = parsed.searchParams.get("awb");
+      const data = awb ? [this.ndrEvents.get(awb)].filter(Boolean) : [...this.ndrEvents.values()];
+      return json(res, 200, {
+        data,
+        page: 1,
+        per_page: 50,
+        total: data.length,
+        next_page: null,
+      });
     }
 
     // Writes
