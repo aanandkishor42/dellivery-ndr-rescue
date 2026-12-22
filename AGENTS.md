@@ -30,7 +30,7 @@ Automated tests play customers in English, Hinglish, Hindi, Tamil against a TMS 
 
 ## Architecture principle (the core differentiator)
 **The LLM never decides actions freely. Code owns state and side effects; the LLM only (a) understands language and (b) writes the reply.**
-- Per-conversation deterministic state machine, one flow per failure reason: customer_unreachable, wrong_address, not_ordered, refused (confirm the exact reason codes from the real data).
+- Per-conversation deterministic state machine, one flow per failure reason using the 5 real TMS reason codes from `docs/source/ndr_events.jsonl`: `CUSTOMER_NOT_REACHABLE`, `ADDRESS_ISSUE`, `FUTURE_DELIVERY_REQUESTED`, `CUSTOMER_REFUSED`, `COD_NOT_READY`. "I never ordered this" / not-ordered intent is handled as the RTO path under `CUSTOMER_REFUSED` (no separate TMS reason code in data).
 - Each turn: LLM returns strict JSON {detected_language, intent, extracted:{slot|address|pincode|landmark|payment_switch}, sentiment/abuse flag, reply_text}. Code validates with Zod, validates business rules (pincode format/serviceability, slot in allowed window), transitions state, then performs TMS actions.
 - If LLM output is invalid, retry once with a repair prompt, then fall back to a safe templated reply in the customer's language and flag for human takeover.
 - Deterministic guardrails run in code on every outbound message: no refund/discount/compensation promises, no commitments the brand config does not allow, STOP/opt-out detection (multilingual: STOP, band karo, mat bhejo, nirutthu etc.) handled BEFORE the LLM.
