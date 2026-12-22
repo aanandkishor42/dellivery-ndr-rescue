@@ -1,19 +1,55 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import type { Env } from "./env.js";
+import { PgRepo } from "./db/pgRepo.js";
+import type { ConversationRepo, HealthChecker } from "./db/repo.js";
+import { TmsClientRegistry } from "./tms/registry.js";
+import { registerEvalRoutes } from "./eval/routes.js";
 
 export type BuildAppOptions = {
   env: Env;
+  repo?: ConversationRepo & HealthChecker;
+  tmsRegistry?: TmsClientRegistry;
+  logger?: boolean;
 };
 
 export function buildApp(options: BuildAppOptions): FastifyInstance {
+  const { env } = options;
   const app = Fastify({
-    logger: {
-      level: options.env.LOG_LEVEL,
-    },
+    logger: options.logger ?? true,
   });
 
-  app.get("/healthz", async () => {
-    return { ok: true, service: "dellivery-ndr-rescue" };
+  const repo = options.repo ?? new PgRepo({ connectionString: env.DATABASE_URL });
+  const tmsRegistry =
+    options.tmsRegistry ??
+    new TmsClientRegistry({
+      baseUrl: env.TMS_BASE_URL,
+      maxPerMinute: env.TMS_RATE_LIMIT_PER_MIN,
+      logger: (log) => {
+        // PII-safe, key-safe call log (no request/response bodies, no API key).
+        // CallerId/tenant scoping is handled by the per-key limiter; we do not log keys.
+        app.log.info({ tms: log }, "tms call");
+      },
+    });
+
+  app.setErrorHandler((err, _request, reply) => {
+    // Never leak stack traces or secrets.
+    app.log.error({ err: { message: err instanceof Error ? err.message : "unknown" } }, "request failed");
+    reply.code(500).send({ error: { code: "INTERNAL", message: "Internal server error" } });
+  });
+
+  app.get("/healthz", async (_request, reply) => {
+    try {
+      await repo.checkDb();
+      return { ok: true, db: "ok", service: "dellivery-ndr-rescue" };
+    } catch {
+      return reply.code(503).send({ ok: false, db: "down", service: "dellivery-ndr-rescue" });
+    }
+  });
+
+  registerEvalRoutes(app, { tmsRegistry, repo, env });
+
+  app.addHook("onClose", async () => {
+    if (repo instanceof PgRepo) await repo.close();
   });
 
   return app;
