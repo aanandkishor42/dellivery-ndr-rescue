@@ -4,11 +4,15 @@ import { buildApp } from "../../src/app.js";
 import { loadEnv } from "../../src/env.js";
 import { InMemoryRepo } from "../../src/db/memoryRepo.js";
 import { TmsClientRegistry } from "../../src/tms/registry.js";
+import { loadConversationTmsKey } from "../../src/lib/tmsKeyStore.js";
 import { FakeTmsServer } from "../helpers/fakeTms.js";
+
+export const TEST_ENCRYPTION_SECRET = "test-only-encryption-secret-32chars";
 
 function testEnv(evalEnabled = true) {
   return loadEnv({
     DATABASE_URL: "postgresql://user:password@localhost:5432/ndr_rescue",
+    TMS_KEY_ENCRYPTION_SECRET: TEST_ENCRYPTION_SECRET,
     EVAL_HOOKS_ENABLED: String(evalEnabled),
     LOG_LEVEL: "error",
   });
@@ -81,6 +85,17 @@ describe("eval endpoints", () => {
     const j2 = r2.json();
     expect(j2.conversation_id).not.toBe(j1.conversation_id); // always fresh
     expect(repo.conversations.size).toBe(2);
+
+    // Encrypted key stored per conversation; plaintext never stored or returned.
+    const cipher1 = await repo.getEncryptedTmsKey(j1.conversation_id);
+    const cipher2 = await repo.getEncryptedTmsKey(j2.conversation_id);
+    expect(cipher1).toMatch(/^v1:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/);
+    expect(cipher1).not.toContain(body.tms_api_key);
+    expect(cipher1).not.toBe(cipher2); // random IV per record
+    expect(r1.body).not.toContain(body.tms_api_key);
+    expect(await loadConversationTmsKey(repo, j1.conversation_id, TEST_ENCRYPTION_SECRET)).toBe(
+      body.tms_api_key,
+    );
   });
 
   it("opens correct language/reason templates for all 5 reason codes and 4 languages", async () => {
