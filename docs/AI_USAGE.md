@@ -20,3 +20,21 @@ Running log of what AI generated and what I (developer) reviewed/changed. (Per A
 **Notes:**
 - No application code was written in P0.
 - The throwaway sandbox key was used only for exploration and was redacted from docs; it must not be committed.
+
+## P1 — Scaffold + DB schema/migrations + TMS client + tests (2026-12-22)
+
+**AI-generated (this session):**
+- Scaffolded Node + TypeScript + Fastify project (`package.json`, `tsconfig.json`, `vitest.config.ts`, `.env.example`, `src/env.ts` Zod validation, `src/app.ts` with `/healthz`, `src/server.ts`).
+- Added initial Postgres SQL migration (`migrations/001_init.sql`) covering conversations/messages/state, actions ledger, timeline, opt-outs, reminders, brand config, NDR ingest, TMS call logs; added a small SQL migration runner (`src/db/migrate.ts`) using `pg`.
+- Implemented TMS client (`src/tms/`) with: per-key token-bucket rate limiter shared across calls, retry/backoff+jitter for 5xx/timeout/429 with Retry-After support, no 4xx retries, required Idempotency-Key for all writes, read-after-write verification on ambiguous write failures (timeout/5xx/lost response), IST re-attempt date/slot validation, and centralized TMS config/types.
+- Implemented central PII masking utility (`src/lib/pii.ts`) and IST time helpers (`src/lib/time.ts`).
+- Added fault-injecting fake TMS (`tests/helpers/fakeTms.ts`) and Vitest unit tests for rate limiter, retry helpers, PII masking, IST date rules, and TMS client behavior (no retry on 4xx, 5xx retry, Retry-After honored, write refused without idempotency key, no double reschedule on lost response / 500-after-apply).
+- Fixed Windows PowerShell BOM issue in scaffold files that broke Vitest parsing.
+
+**Human-reviewed/changed:**
+- User should review TMS client retry/read-after-write logic, migration schema, and env variable names/defaults before P2.
+- No DB connection was executed by AI (no .env read/printed). User should run migration/DB checks manually if desired.
+
+**Notes:**
+- No real `.env` was created/edited by AI. `.env.example` contains placeholders only.
+- Unit tests run without a real database.
