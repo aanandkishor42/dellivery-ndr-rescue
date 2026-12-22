@@ -17,6 +17,8 @@ services:
         value: https://d2fx6o52qv8n2b.cloudfront.net
       - key: TMS_RATE_LIMIT_PER_MIN
         value: "30"
+      - key: TMS_KEY_ENCRYPTION_SECRET
+        sync: false # set in Render dashboard to a random 32+ char secret
       - key: EVAL_HOOKS_ENABLED
         value: "true"
       - key: LLM_PROVIDER

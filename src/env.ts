@@ -6,6 +6,9 @@ const envSchema = z.object({
   DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
   TMS_BASE_URL: z.string().url().default("https://d2fx6o52qv8n2b.cloudfront.net"),
   TMS_RATE_LIMIT_PER_MIN: z.coerce.number().int().positive().default(30),
+  TMS_KEY_ENCRYPTION_SECRET: z
+    .string()
+    .min(32, "TMS_KEY_ENCRYPTION_SECRET must be at least 32 characters"),
   EVAL_HOOKS_ENABLED: z
     .string()
     .default("false")
