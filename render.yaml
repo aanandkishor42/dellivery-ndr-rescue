@@ -26,7 +26,9 @@ services:
       - key: LLM_PROVIDER
         value: gemini
       - key: LLM_MODEL
-        value: gemini-2.0-flash
+        sync: false # set in Render dashboard to your primary model name
+      - key: LLM_FALLBACK_MODEL
+        sync: false # set in Render dashboard to your fallback model name
       - key: GEMINI_API_KEY
         sync: false # set in Render dashboard
       - key: LOG_LEVEL

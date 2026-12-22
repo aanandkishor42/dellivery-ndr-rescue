@@ -14,7 +14,8 @@ const envSchema = z.object({
     .default("false")
     .transform((v) => v.toLowerCase() === "true"),
   LLM_PROVIDER: z.string().default("gemini"),
-  LLM_MODEL: z.string().default("gemini-2.0-flash"),
+  LLM_MODEL: z.string().min(1).optional(),
+  LLM_FALLBACK_MODEL: z.string().min(1).optional(),
   GEMINI_API_KEY: z.string().optional(),
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
   REMINDER_DELAY_MINUTES_DEFAULT: z.coerce.number().int().positive().default(30),
