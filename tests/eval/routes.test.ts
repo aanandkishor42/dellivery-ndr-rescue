@@ -5,6 +5,9 @@ import { loadEnv } from "../../src/env.js";
 import { InMemoryRepo } from "../../src/db/memoryRepo.js";
 import { TmsClientRegistry } from "../../src/tms/registry.js";
 import { loadConversationTmsKey } from "../../src/lib/tmsKeyStore.js";
+import { AgentLlmClient } from "../../src/agent/llmClient.js";
+import type { AgentDeps } from "../../src/agent/stateMachine.js";
+import { FakeLlmProvider, llmJson } from "../helpers/fakeLlm.js";
 import { FakeTmsServer } from "../helpers/fakeTms.js";
 
 export const TEST_ENCRYPTION_SECRET = "test-only-encryption-secret-32chars";
@@ -25,7 +28,7 @@ describe("eval endpoints", () => {
     while (cleanups.length) await cleanups.pop()!();
   });
 
-  async function setup(evalEnabled = true) {
+  async function setup(evalEnabled = true, agentDeps?: AgentDeps) {
     const fake = new FakeTmsServer();
     const baseUrl = await fake.start();
     const repo = new InMemoryRepo();
@@ -38,6 +41,7 @@ describe("eval endpoints", () => {
       env: testEnv(evalEnabled),
       repo,
       tmsRegistry,
+      agentDeps,
       logger: false,
     });
     await app.ready();
@@ -132,8 +136,15 @@ describe("eval endpoints", () => {
     expect(repo.conversations.size).toBe(20);
   });
 
-  it("persists customer message and returns placeholder reply", async () => {
-    const { app, fake, repo } = await setup();
+  it("wires the agent into /messages, persists state and token usage, and never leaks internal text", async () => {
+    const provider = new FakeLlmProvider([
+      llmJson({ detected_language: "hi", intent: "prepaid", extracted: { payment_switch: true } }),
+    ]);
+    const agentDeps: AgentDeps = {
+      llm: new AgentLlmClient({ provider, primaryModel: "model-primary", backoffMs: 0, sleep: async () => {} }),
+    };
+    const { app, fake, repo } = await setup(true, agentDeps);
+    fake.validApiKey = "tms_key_for_messages";
     fake.seedNdr({
       ndr_id: "NDR2",
       awb: "A2",
@@ -144,7 +155,7 @@ describe("eval endpoints", () => {
     const start = await app.inject({
       method: "POST",
       url: "/api/eval/conversations",
-      payload: { awb: "A2", tms_api_key: "k" },
+      payload: { awb: "A2", tms_api_key: "tms_key_for_messages" },
     });
     const { conversation_id } = start.json();
 
@@ -155,13 +166,71 @@ describe("eval endpoints", () => {
     });
     expect(res.statusCode).toBe(200);
     const body = res.json();
-    expect(Array.isArray(body.messages)).toBe(true);
     expect(body.messages.length).toBe(1);
-    expect(body.messages[0].text).toContain("संदेश");
+    expect(body.messages[0].text).toMatch(/[\u0900-\u097F]/);
+    expect(body.messages[0].text).not.toMatch(/COD_NOT_READY|ready_to_write|TMS|LLM|reason_code/i);
+    expect(body.messages[0].text).toContain("पुष्टि");
 
     const msgs = await repo.listMessages(conversation_id);
     expect(msgs.map((m) => m.role)).toEqual(["agent", "customer", "agent"]);
     expect(msgs[1].text).toBe("ऑनलाइन भुगतान कर सकता हूँ?");
+
+    const state = await repo.getAgentState(conversation_id);
+    expect(state?.state).toBe("awaiting_confirmation");
+    expect(state?.pendingAction).toBe("prepaid");
+    expect(state?.outcomeAction).toBe("none");
+    expect(repo.agentTurns).toEqual([
+      expect.objectContaining({
+        conversationId: conversation_id,
+        model: "model-primary",
+        totalTokens: 20,
+        outcomeAction: "none",
+      }),
+    ]);
+    expect(fake.calls.some((c) => c.method === "POST")).toBe(false); // no TMS writes in P3
+  });
+
+  it("uses the decrypted conversation TMS key only for pincode reads", async () => {
+    const provider = new FakeLlmProvider([
+      llmJson({
+        detected_language: "en",
+        intent: "address_update",
+        extracted: {
+          address_line1: "Flat 302, Shanti Apartments",
+          landmark: "SBI ATM",
+          city: "Bengaluru",
+          pincode: "560038",
+        },
+      }),
+    ]);
+    const agentDeps: AgentDeps = {
+      llm: new AgentLlmClient({ provider, primaryModel: "model-primary", backoffMs: 0, sleep: async () => {} }),
+    };
+    const { app, fake } = await setup(true, agentDeps);
+    fake.validApiKey = "pincode_read_key";
+    fake.seedNdr({
+      ndr_id: "NDR3",
+      awb: "A3",
+      brand: "Bewakoof",
+      reason_code: "ADDRESS_ISSUE",
+      customer: { name: "Kavya", preferred_language: "en" },
+    });
+    const start = await app.inject({
+      method: "POST",
+      url: "/api/eval/conversations",
+      payload: { awb: "A3", tms_api_key: "pincode_read_key" },
+    });
+    const { conversation_id } = start.json();
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/eval/conversations/${conversation_id}/messages`,
+      payload: { text: "Flat 302, Shanti Apartments, near SBI ATM, Bengaluru 560038" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().messages[0].text).toContain("560038");
+    expect(fake.calls.some((c) => c.method === "GET" && c.url === "/v1/pincodes/560038")).toBe(true);
+    expect(fake.calls.some((c) => c.method === "POST")).toBe(false);
   });
 
   it("returns clear JSON errors for bad body, unknown conversation, TMS 401/404, TMS down", async () => {

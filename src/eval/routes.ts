@@ -5,6 +5,20 @@ import { encryptTmsKeyForConversation } from "../lib/tmsKeyStore.js";
 import { TmsClientRegistry, TmsHttpError } from "../tms/index.js";
 import { getOpeningMessage, normalizeLanguage } from "../conversations/opening.js";
 import type { TmsNdrItem } from "../tms/types.js";
+import { loadConversationTmsKey } from "../lib/tmsKeyStore.js";
+import {
+  initialAgentState,
+  runAgentTurn,
+  type AgentDeps,
+  type AgentOutcomeAction,
+  type AgentPhase,
+  type AgentState,
+  type AgentTurnResult,
+  type CollectedFields,
+} from "../agent/stateMachine.js";
+import { TEMPLATES } from "../agent/templates.js";
+import { tmsPincodeChecker } from "../agent/validators.js";
+import { emptyUsage } from "../llm/types.js";
 
 const startSchema = z.object({
   awb: z.string().min(1).max(64),
@@ -19,21 +33,30 @@ type EvalDeps = {
   tmsRegistry: TmsClientRegistry;
   repo: ConversationRepo & HealthChecker;
   env: { EVAL_HOOKS_ENABLED: boolean; TMS_KEY_ENCRYPTION_SECRET: string };
+  agentDeps: AgentDeps;
 };
 
 function errorJson(reply: FastifyReply, status: number, code: string, message: string) {
   return reply.code(status).send({ error: { code, message } });
 }
 
-function placeholderReply(language: string | null | undefined, reasonCode: string): string {
-  const lang = normalizeLanguage(language);
-  const texts: Record<typeof lang, string> = {
-    en: `Thanks for your message about order (${reasonCode}). Our team will review the details and follow up on this delivery.`,
-    hinglish: `Aapka message mil gaya hai (${reasonCode}). Hamari team details dekhegi aur is delivery par aage badhegi.`,
-    hi: `आपका संदेश मिल गया है (${reasonCode})। हमारी टीम विवरण देखेगी और इस डिलीवरी पर आगे कार्रवाई करेगी।`,
-    ta: `உங்கள் செய்தி கிடைத்தது (${reasonCode}). எங்கள் குழு விவரங்களைப் பார்த்து இந்த டெலிவரி தொடர்பாக நடவடிக்கை எடுக்கும்.`,
+function stateFromRecord(
+  record: Awaited<ReturnType<ConversationRepo["getAgentState"]>>,
+  conv: { reasonCode: string; language?: string | null },
+): AgentState {
+  if (!record) {
+    return initialAgentState(conv.reasonCode, normalizeLanguage(conv.language));
+  }
+  return {
+    reasonCode: record.reasonCode,
+    language: normalizeLanguage(record.language ?? conv.language),
+    phase: record.state as AgentPhase,
+    collected: (record.collected ?? {}) as CollectedFields,
+    pendingAction: (record.pendingAction as AgentOutcomeAction | null) ?? null,
+    redirectCount: record.redirectCount,
+    optedOut: record.optedOut,
+    handedOver: record.handedOver,
   };
-  return texts[lang];
 }
 
 export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
@@ -132,7 +155,55 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
         return errorJson(reply, 404, "CONVERSATION_NOT_FOUND", "Conversation not found");
       }
 
-      const replyText = placeholderReply(conv.language, conv.reasonCode);
+      const language = normalizeLanguage(conv.language);
+      let state: AgentState;
+      try {
+        state = stateFromRecord(await deps.repo.getAgentState(id), conv);
+      } catch {
+        return errorJson(reply, 500, "INTERNAL", "Could not load conversation state");
+      }
+
+      // Decrypt the conversation's TMS key only inside this TMS read path (pincode lookup).
+      const pincodeChecker = async (pincode: string) => {
+        try {
+          const apiKey = await loadConversationTmsKey(
+            deps.repo,
+            id,
+            deps.env.TMS_KEY_ENCRYPTION_SECRET,
+          );
+          return await tmsPincodeChecker(deps.tmsRegistry.forApiKey(apiKey))(pincode);
+        } catch {
+          return { valid: false, serviceable: false };
+        }
+      };
+
+      let result: AgentTurnResult;
+      try {
+        result = await runAgentTurn(deps.agentDeps, {
+          state,
+          customerText: text,
+          pincodeChecker,
+        });
+      } catch {
+        // Never crash a conversation on an agent failure; hand over to a human.
+        const safe = state;
+        safe.handedOver = true;
+        safe.phase = "handed_over";
+        result = {
+          replyText: TEMPLATES[language].humanTakeover,
+          state: safe,
+          outcome: { action: "hand_over", status: "closed", needsHumanTakeover: true },
+          modelUsed: null,
+          usage: emptyUsage(),
+          fallbackUsed: false,
+        };
+        deps.agentDeps.logger?.({
+          model: null,
+          usage: emptyUsage(),
+          fallbackUsed: false,
+          handedOver: true,
+        });
+      }
 
       try {
         await deps.repo.appendMessage({
@@ -146,14 +217,39 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
           conversationId: id,
           tenantKey: conv.tenantKey,
           role: "agent",
-          text: replyText,
-          language: conv.language,
+          text: result.replyText,
+          language: result.state.language,
         });
+        await deps.repo.saveAgentTurn(
+          {
+            conversationId: id,
+            state: result.state.phase,
+            reasonCode: result.state.reasonCode,
+            language: result.state.language,
+            collected: result.state.collected as Record<string, unknown>,
+            pendingAction: result.state.pendingAction,
+            redirectCount: result.state.redirectCount,
+            optedOut: result.state.optedOut,
+            handedOver: result.state.handedOver,
+            outcomeAction: result.outcome.action,
+            outcomeStatus: result.outcome.status,
+          },
+          {
+            conversationId: id,
+            model: result.modelUsed,
+            promptTokens: result.usage.promptTokens,
+            completionTokens: result.usage.completionTokens,
+            totalTokens: result.usage.totalTokens,
+            fallbackUsed: result.fallbackUsed,
+            handedOver: result.state.handedOver,
+            outcomeAction: result.outcome.action,
+          },
+        );
       } catch {
         return errorJson(reply, 500, "INTERNAL", "Could not save message");
       }
 
-      return reply.code(200).send({ messages: [{ text: replyText }] });
+      return reply.code(200).send({ messages: [{ text: result.replyText }] });
     },
   );
 }

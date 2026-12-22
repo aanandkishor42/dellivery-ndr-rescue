@@ -5,11 +5,14 @@ import type { ConversationRepo, HealthChecker } from "./db/repo.js";
 import { TmsClientRegistry } from "./tms/registry.js";
 import { registerEvalRoutes } from "./eval/routes.js";
 import { maskSecretsInError } from "./lib/crypto.js";
+import { createAgentDeps } from "./agent/factory.js";
+import type { AgentDeps } from "./agent/stateMachine.js";
 
 export type BuildAppOptions = {
   env: Env;
   repo?: ConversationRepo & HealthChecker;
   tmsRegistry?: TmsClientRegistry;
+  agentDeps?: AgentDeps;
   logger?: boolean;
 };
 
@@ -51,7 +54,8 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     }
   });
 
-  registerEvalRoutes(app, { tmsRegistry, repo, env });
+  const agentDeps = options.agentDeps ?? createAgentDeps(env, app.log);
+  registerEvalRoutes(app, { tmsRegistry, repo, env, agentDeps });
 
   app.addHook("onClose", async () => {
     if (repo instanceof PgRepo) await repo.close();
