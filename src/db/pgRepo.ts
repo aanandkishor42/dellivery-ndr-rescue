@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import pg from "pg";
 import type {
+  AgentStateRecord,
+  AgentTurnUsageRecord,
   AppendMessageInput,
   ConversationRecord,
   ConversationRepo,
@@ -58,9 +60,9 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       );
 
       await client.query(
-        `INSERT INTO conversation_state (conversation_id, state, reason_code, updated_at)
-         VALUES ($1, $2, $3, $4)`,
-        [id, "opened", input.reasonCode, now],
+        `INSERT INTO conversation_state (conversation_id, state, reason_code, language, updated_at)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [id, "opened", input.reasonCode, input.language ?? null, now],
       );
 
       await client.query(
@@ -151,6 +153,112 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       [conversationId],
     );
     return res.rows.map((r) => mapMessage(r as Record<string, unknown>));
+  }
+
+  async getAgentState(conversationId: string): Promise<AgentStateRecord | null> {
+    const res = await this.pool.query(
+      `SELECT conversation_id, state, reason_code, language, collected, pending_action,
+              redirect_count, opted_out, handed_over, outcome_action, outcome_status
+       FROM conversation_state WHERE conversation_id = $1`,
+      [conversationId],
+    );
+    if (res.rows.length === 0) return null;
+    const row = res.rows[0] as Record<string, unknown>;
+    const pending = row.pending_action;
+    return {
+      conversationId: String(row.conversation_id),
+      state: String(row.state),
+      reasonCode: String(row.reason_code),
+      language: (row.language as string | null) ?? null,
+      collected: (row.collected as Record<string, unknown>) ?? {},
+      pendingAction: typeof pending === "string" ? pending : null,
+      redirectCount: Number(row.redirect_count ?? 0),
+      optedOut: Boolean(row.opted_out),
+      handedOver: Boolean(row.handed_over),
+      outcomeAction: (row.outcome_action as string | null) ?? null,
+      outcomeStatus: (row.outcome_status as string | null) ?? null,
+    };
+  }
+
+  async saveAgentTurn(state: AgentStateRecord, usage: AgentTurnUsageRecord): Promise<void> {
+    const now = new Date().toISOString();
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `INSERT INTO conversation_state
+          (conversation_id, state, reason_code, language, collected, pending_action,
+           redirect_count, opted_out, handed_over, outcome_action, outcome_status, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+         ON CONFLICT (conversation_id) DO UPDATE SET
+           state = EXCLUDED.state,
+           reason_code = EXCLUDED.reason_code,
+           language = EXCLUDED.language,
+           collected = EXCLUDED.collected,
+           pending_action = EXCLUDED.pending_action,
+           redirect_count = EXCLUDED.redirect_count,
+           opted_out = EXCLUDED.opted_out,
+           handed_over = EXCLUDED.handed_over,
+           outcome_action = EXCLUDED.outcome_action,
+           outcome_status = EXCLUDED.outcome_status,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          state.conversationId,
+          state.state,
+          state.reasonCode,
+          state.language ?? null,
+          JSON.stringify(state.collected),
+          state.pendingAction ? JSON.stringify(state.pendingAction) : null,
+          state.redirectCount,
+          state.optedOut,
+          state.handedOver,
+          state.outcomeAction ?? null,
+          state.outcomeStatus ?? null,
+          now,
+        ],
+      );
+
+      const nextRes = await client.query<{ next_index: number }>(
+        `SELECT COALESCE(MAX(turn_index), -1) + 1 AS next_index
+         FROM agent_turns WHERE conversation_id = $1`,
+        [usage.conversationId],
+      );
+      await client.query(
+        `INSERT INTO agent_turns
+          (conversation_id, turn_index, model, prompt_tokens, completion_tokens,
+           total_tokens, fallback_used, handed_over, outcome_action, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [
+          usage.conversationId,
+          Number(nextRes.rows[0]?.next_index ?? 0),
+          usage.model,
+          usage.promptTokens,
+          usage.completionTokens,
+          usage.totalTokens,
+          usage.fallbackUsed,
+          usage.handedOver,
+          usage.outcomeAction,
+          now,
+        ],
+      );
+
+      const conversationStatus = state.optedOut || state.state === "closed_abuse"
+        ? "closed"
+        : state.handedOver
+          ? "handed_over"
+          : "awaiting_customer";
+      await client.query(
+        `UPDATE conversations SET status = $2, updated_at = $3 WHERE id = $1`,
+        [state.conversationId, conversationStatus, now],
+      );
+
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }
 

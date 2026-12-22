@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import type {
+  AgentStateRecord,
+  AgentTurnUsageRecord,
   AppendMessageInput,
   ConversationRecord,
   ConversationRepo,
@@ -12,6 +14,8 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
   readonly conversations = new Map<string, ConversationRecord>();
   readonly encryptedKeys = new Map<string, string>();
   readonly messages: MessageRecord[] = [];
+  readonly agentStates = new Map<string, AgentStateRecord>();
+  readonly agentTurns: AgentTurnUsageRecord[] = [];
   private messageId = 1;
   dbHealthy = true;
 
@@ -34,6 +38,17 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     };
     this.conversations.set(conv.id, conv);
     this.encryptedKeys.set(conv.id, input.tmsKeyEncrypted);
+    this.agentStates.set(conv.id, {
+      conversationId: conv.id,
+      state: "opened",
+      reasonCode: conv.reasonCode,
+      language: conv.language ?? null,
+      collected: {},
+      pendingAction: null,
+      redirectCount: 0,
+      optedOut: false,
+      handedOver: false,
+    });
     this.messages.push({
       id: this.messageId++,
       conversationId: conv.id,
@@ -81,5 +96,22 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       if (!conv || conv.tenantKey !== tenantKey) return [];
     }
     return this.messages.filter((m) => m.conversationId === conversationId);
+  }
+
+  async getAgentState(conversationId: string): Promise<AgentStateRecord | null> {
+    return this.agentStates.get(conversationId) ?? null;
+  }
+
+  async saveAgentTurn(state: AgentStateRecord, usage: AgentTurnUsageRecord): Promise<void> {
+    this.agentStates.set(state.conversationId, { ...state });
+    this.agentTurns.push({ ...usage });
+    const conv = this.conversations.get(state.conversationId);
+    if (conv) {
+      conv.status = state.optedOut || state.state === "closed_abuse"
+        ? "closed"
+        : state.handedOver
+          ? "handed_over"
+          : "awaiting_customer";
+    }
   }
 }

@@ -42,12 +42,39 @@ export type AppendMessageInput = {
   metadata?: Record<string, unknown>;
 };
 
+export type AgentStateRecord = {
+  conversationId: string;
+  state: string;
+  reasonCode: string;
+  language?: string | null;
+  collected: Record<string, unknown>;
+  pendingAction: string | null;
+  redirectCount: number;
+  optedOut: boolean;
+  handedOver: boolean;
+  outcomeAction?: string | null;
+  outcomeStatus?: string | null;
+};
+
+export type AgentTurnUsageRecord = {
+  conversationId: string;
+  model: string | null;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  fallbackUsed: boolean;
+  handedOver: boolean;
+  outcomeAction: string;
+};
+
 export interface ConversationRepo {
   createConversation(input: CreateConversationInput): Promise<ConversationRecord>;
   getConversation(id: string, tenantKey?: string): Promise<ConversationRecord | null>;
   getEncryptedTmsKey(conversationId: string, tenantKey?: string): Promise<string | null>;
   appendMessage(input: AppendMessageInput): Promise<MessageRecord>;
   listMessages(conversationId: string, tenantKey?: string): Promise<MessageRecord[]>;
+  getAgentState(conversationId: string): Promise<AgentStateRecord | null>;
+  saveAgentTurn(state: AgentStateRecord, usage: AgentTurnUsageRecord): Promise<void>;
 }
 
 export interface HealthChecker {
