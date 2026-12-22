@@ -31,6 +31,7 @@ Health check: `GET http://localhost:3000/healthz` (checks DB; returns 503 if DB 
 - `DATABASE_URL`
 - `TMS_BASE_URL`
 - `TMS_RATE_LIMIT_PER_MIN`
+- `TMS_KEY_ENCRYPTION_SECRET` (required, 32+ characters; set in `render.yaml` as `sync: false`)
 - `EVAL_HOOKS_ENABLED`
 - `LLM_PROVIDER`
 - `LLM_MODEL`
@@ -58,8 +59,10 @@ Persists the customer message and returns a placeholder structured reply. No TMS
 
 Errors are JSON: bad body = 400, unknown conversation = 404, TMS 401/404 = matching 4xx, TMS down = 502. No keys or stack traces are returned.
 
-### API key handling (P2 choice)
-The request `tms_api_key` is kept **only in memory for that request** and sent to TMS as `Authorization: Bearer <key>`. It is **never stored or logged in plain text**. Postgres stores only a one-way SHA-256 hash (`tenant_key`) for tenant scoping. Rationale: avoids secret-at-rest/encryption-key management in the pilot while still enforcing per-tenant isolation. P4+ may revisit if durable background TMS calls need stored credentials.
+### API key handling
+The request `tms_api_key` is encrypted at rest per conversation with **AES-256-GCM** and a fresh random 12-byte IV per record (`v1:<iv>:<tag>:<ciphertext>`), using a 32-byte key derived via SHA-256 from `TMS_KEY_ENCRYPTION_SECRET` (32+ characters). Postgres stores only the ciphertext in `conversations.tms_key_encrypted` plus a one-way SHA-256 hash (`tenant_key`) for tenant scoping. The key is **never stored or logged in plain text**, and ciphertext/keys/secrets are masked in error output.
+
+`loadConversationTmsKey` decrypts the key for a conversation and is intended for use **only inside the TMS call path** (later write-backs, reminders). This ensures `/api/eval/conversations/{id}/messages`, which receives only `{"text"}`, can still call TMS on behalf of the tenant. See `ARCHITECTURE.md` for design details.
 
 ## Dockerless deploy on Render (free tier) + Neon Postgres
 
@@ -92,3 +95,4 @@ node -e "require('dotenv').config(); const {Client}=require('pg'); const c=new C
 - `docs/requirements-log.md`
 - `docs/tms-notes.md`
 - `docs/AI_USAGE.md`
+- `ARCHITECTURE.md`

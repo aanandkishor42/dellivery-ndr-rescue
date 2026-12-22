@@ -48,7 +48,7 @@ Running log of what AI generated and what I (developer) reviewed/changed. (Per A
 - Added Postgres-backed repository (`src/db/pgRepo.ts`) implementing the P1 `ConversationRepo`/`HealthChecker` interfaces, plus an in-memory repo (`src/db/memoryRepo.ts`) for tests.
 - Updated `/healthz` to check DB and return 503 when DB is down.
 - Added JSON error handling (400 bad body, 404 unknown conversation/NDR, TMS 401/404 -> 4xx, TMS down/5xx/timeout -> 502) with no key or stack trace leakage.
-- Chose to keep `tms_api_key` **in memory for the request only** and persist only a SHA-256 hash as `tenant_key` for scoping; documented in README.
+- Initially chose to keep `tms_api_key` in memory for the request only with a SHA-256 `tenant_key` hash; **superseded by the P2 encrypted-at-rest fix below** after user review.
 - Added `render.yaml` (Dockerless Render web service, `npm run migrate && npm run start`, `/healthz` health check) and README with environment variable names only and free-tier keep-alive note.
 - Added tests (`tests/eval/routes.test.ts`) against the fault-injecting fake TMS covering fresh conversations, all 5x4 opening templates, message persistence, JSON errors, and DB-aware health check.
 
@@ -58,3 +58,24 @@ Running log of what AI generated and what I (developer) reviewed/changed. (Per A
 **Notes:**
 - No real `.env` was read, printed, created, or edited by AI.
 - Unit tests do not need a real database.
+
+## P2 fix — Encrypted-at-rest TMS key (2026-12-22)
+
+**Human issue found:**
+- `POST /api/eval/conversations/{id}/messages` receives only `{"text"}`, but later phases (TMS write-backs, reminders) need the tenant's TMS key; a hash-only approach cannot supply it.
+
+**AI-generated:**
+- `src/lib/crypto.ts`: AES-256-GCM encrypt/decrypt with random 12-byte IV per record, key derived as `SHA-256(TMS_KEY_ENCRYPTION_SECRET)` (32+ chars), serialized `v1:<base64(iv)>:<base64(tag)>:<base64(ciphertext)>`, plus `maskSecretsInError` to redact keys/ciphertext/secret in error text.
+- `migrations/002_conversation_tms_key.sql`: adds `conversations.tms_key_encrypted`.
+- `src/lib/tmsKeyStore.ts`: `encryptTmsKeyForConversation` and `loadConversationTmsKey` (decryption helper intended only inside the TMS call path). SHA-256 `tenant_key` retained for scoping.
+- `src/env.ts`, `.env.example`, `render.yaml`: added `TMS_KEY_ENCRYPTION_SECRET` validation, placeholder, and `sync: false` Render variable.
+- `src/db/repo.ts`, `src/db/pgRepo.ts`, `src/db/memoryRepo.ts`, `src/eval/routes.ts`, `src/app.ts`: store ciphertext per conversation, add `getEncryptedTmsKey`, mask errors.
+- `tests/lib/crypto.test.ts` + `tests/eval/routes.test.ts`: round trip, random IV, tamper detection (ciphertext/tag/IV), wrong secret fails, short secret rejected, masking, repository helper, and eval-endpoint assertions that ciphertext is stored without plaintext key.
+- Updated `README.md` (env var names only, key handling), `ARCHITECTURE.md` (notes, diagram, data model, sequence, failure handling, trade-offs), and this log.
+
+**Human-reviewed/changed:**
+- User should set `TMS_KEY_ENCRYPTION_SECRET` in local `.env` and Render dashboard; rotating it makes existing ciphertext undecryptable (no rotation implemented yet).
+
+**Notes:**
+- No real `.env` was read, printed, created, or edited by AI.
+- `npm test` (7 files, 35 tests) and `npm run build` passed; DB migration/connectivity to be run by user.
