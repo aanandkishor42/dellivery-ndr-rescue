@@ -428,7 +428,7 @@ describe("code-owned conversation state machine", () => {
     });
   });
 
-  it("hands over after the single allowed pincode correction ask fails again", async () => {
+  it("hands over only after the allowed pincode correction attempts fail", async () => {
     const { deps } = setup([
       llmJson({
         intent: "address_update",
@@ -453,7 +453,51 @@ describe("code-owned conversation state machine", () => {
       customerText: "Sorry, 999999",
     }));
     expect(second.diagnostics.validation).toMatchObject({ stage: "address", ok: false, reason: "pincode is not serviceable" });
-    expect(second.outcome.action).toBe("hand_over");
-    expect(second.state.handedOver).toBe(true);
+    expect(second.state.phase).toBe("collecting");
+    expect(second.state.askedFor).toBe("pincode");
+    expect(second.state.pincodeRetries).toBe(2); // first rejection + one more allowed attempt
+    expect(second.outcome.action).toBe("none");
+
+    const third = await runAgentTurn(deps, turnInput({
+      state: second.state,
+      customerText: "Sorry, 999999",
+    }));
+    expect(third.diagnostics.validation).toMatchObject({ stage: "address", ok: false, reason: "pincode is not serviceable" });
+    expect(third.outcome.action).toBe("hand_over");
+    expect(third.state.handedOver).toBe(true);
+  });
+
+  it("a rejected pincode allows at least one more attempt before any human handover", async () => {
+    const { deps } = setup([
+      llmJson({
+        intent: "address_update",
+        extracted: { address_line1: "Flat 302, Shanti Apartments", landmark: "SBI ATM", city: "Delhi", pincode: "41102" },
+      }),
+    ]);
+    const first = await runAgentTurn(deps, turnInput({
+      state: initialAgentState("ADDRESS_ISSUE", "en", { city: "Delhi" }),
+      customerText: "Flat 302, Shanti Apartments, near SBI ATM, pincode 41102",
+    }));
+    expect(first.state.askedFor).toBe("pincode");
+    expect(first.state.phase).toBe("collecting");
+
+    // First correction attempt with another invalid pincode: must ask again, not hand over.
+    const second = await runAgentTurn(deps, turnInput({
+      state: first.state,
+      customerText: "Sorry, 999999",
+    }));
+    expect(second.outcome.action).not.toBe("hand_over");
+    expect(second.state.handedOver).toBe(false);
+    expect(second.state.phase).toBe("collecting");
+    expect(second.state.askedFor).toBe("pincode");
+    expect(second.state.pincodeRetries).toBe(2);
+
+    // The next invalid pincode is beyond the allowed retries: hand over.
+    const third = await runAgentTurn(deps, turnInput({
+      state: second.state,
+      customerText: "Sorry, 999999",
+    }));
+    expect(third.outcome.action).toBe("hand_over");
+    expect(third.state.handedOver).toBe(true);
   });
 });

@@ -56,7 +56,7 @@ Reads `GET /v1/ndr?awb=...` from TMS using the request's `tms_api_key`, creates 
 Body: `{"text": "..."}`  
 Response: `{"messages": [{"text": "..."}]}`
 
-Runs one turn of the P3 conversation agent and returns a safe reply in the customer's language/script. Code (not the LLM) owns the state machine and validates dates/slots/pincodes before asking the customer to confirm; only after confirmation does the state become `ready_to_write`. City and existing address default from the shipment's NDR record on file, and the agent asks only for genuinely missing/invalid address fields, once each, then hands over rather than repeating a question. No TMS writes yet (P4). Persists agent state, extracted fields, `asked_for`, and per-turn model name/token usage.
+Runs one turn of the P3 conversation agent and returns a safe reply in the customer's language/script. Code (not the LLM) owns the state machine and validates dates/slots/pincodes before asking the customer to confirm; only after confirmation does the state become `ready_to_write`. City and existing address default from the shipment's NDR record on file, and the agent asks only for genuinely missing/invalid address fields, once each, then hands over rather than repeating a question. A rejected pincode allows up to two further correction attempts (persisted as `pincode_retries`) before any handover. No TMS writes yet (P4). Persists agent state, extracted fields, `asked_for`, and per-turn model name/token usage.
 
 To replay the labelled sample set against the live LLM (run this yourself; it spends quota):
 ```powershell

@@ -129,6 +129,7 @@ function displayState(state: AgentState, sample: Sample): string {
     phase: state.phase,
     pendingAction: state.pendingAction,
     askedFor: state.askedFor,
+    pincodeRetries: state.pincodeRetries ?? 0,
     redirectCount: state.redirectCount,
     handedOver: state.handedOver,
     collected: Object.fromEntries(

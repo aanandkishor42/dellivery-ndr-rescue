@@ -366,6 +366,62 @@ describe("eval endpoints", () => {
     expect(afterSecond?.outcomeAction).toBe("hand_over");
   });
 
+  it("persists pincodeRetries so a rejected pincode allows one more attempt before handover", async () => {
+    const provider = new FakeLlmProvider([
+      llmJson({
+        intent: "address_update",
+        extracted: {
+          address_line1: "Flat 302, Shanti Apartments",
+          landmark: "SBI ATM",
+          city: "Delhi",
+          pincode: "41102",
+        },
+      }),
+    ]);
+    const agentDeps: AgentDeps = {
+      llm: new AgentLlmClient({ provider, primaryModel: "model-primary", backoffMs: 0, sleep: async () => {} }),
+    };
+    const { app, fake, repo } = await setup(true, agentDeps);
+    fake.validApiKey = "tms_test_key_retry";
+    fake.seedNdr({
+      ndr_id: "NDR_retry",
+      awb: "A_retry",
+      brand: "Plum",
+      reason_code: "ADDRESS_ISSUE",
+      customer: { name: "Kavya", preferred_language: "en" },
+    });
+    const start = await app.inject({
+      method: "POST",
+      url: "/api/eval/conversations",
+      payload: { awb: "A_retry", tms_api_key: "tms_test_key_retry" },
+    });
+    const { conversation_id } = start.json();
+
+    const send = (text: string) =>
+      app.inject({
+        method: "POST",
+        url: `/api/eval/conversations/${conversation_id}/messages`,
+        payload: { text },
+      });
+
+    const first = await send("Flat 302, Shanti Apartments, near SBI ATM, pincode 41102");
+    expect(first.statusCode).toBe(200);
+    expect(first.json().messages[0].text).toMatch(/valid 6-digit serviceable pincode/i);
+    expect((await repo.getAgentState(conversation_id))?.pincodeRetries).toBe(1);
+
+    const second = await send("Sorry, 999999");
+    expect(second.statusCode).toBe(200);
+    expect(second.json().messages[0].text).toMatch(/valid 6-digit serviceable pincode/i);
+    expect((await repo.getAgentState(conversation_id))?.pincodeRetries).toBe(2);
+
+    const third = await send("Sorry, 999999");
+    expect(third.statusCode).toBe(200);
+    expect(third.json().messages[0].text).toMatch(/team will review/i);
+    const state = await repo.getAgentState(conversation_id);
+    expect(state?.handedOver).toBe(true);
+    expect(state?.pincodeRetries).toBe(2); // no extra attempt beyond the allowed ones
+  });
+
   it("returns clear JSON errors for bad body, unknown conversation, TMS 401/404, TMS down", async () => {
     const { app, fake } = await setup();
     fake.validApiKey = "good-key";

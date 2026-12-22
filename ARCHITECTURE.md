@@ -26,9 +26,11 @@ flowchart LR
     `reason_code`, `language`, `status`, `created_at`, `updated_at`,
     `last_customer_message_at`, `last_agent_message_at`.
 - `messages`: `id`, `conversation_id`, `role`, `text`, `language`, `metadata`, `created_at`.
-- `conversation_state` (`001_init.sql`, extended by `003_agent_state.sql` and `004_agent_ask_tracking.sql`): `state` (agent phase),
+- `conversation_state` (`001_init.sql`, extended by `003_agent_state.sql`, `004_agent_ask_tracking.sql`, and
+  `005_pincode_retries.sql`): `state` (agent phase),
   `reason_code`, `language`, `collected` (NDR-seeded + validated fields), `pending_action`, `asked_for`
-  (last genuinely missing address field asked once), `redirect_count`,
+  (last genuinely missing address field asked once), `pincode_retries` (rejected pincode submissions),
+  `redirect_count`,
   `opted_out`, `handed_over`, `outcome_action`, `outcome_status`, `updated_at`.
 - `agent_turns` (`003_agent_state.sql`): one row per agent turn with `turn_index`, `model`
   (model name only), prompt/completion/total tokens, `fallback_used`, `handed_over`, `outcome_action`.
@@ -78,7 +80,8 @@ flowchart LR
 - **Validation in code** (`src/agent/validators.ts`, `src/lib/time.ts`): IST date today..+3 (not Sunday), slot
   `morning|afternoon|evening`, 6-digit pincode + `GET /v1/pincodes/{pincode}` valid and serviceable, address requires
   line1/landmark/city/pincode. Invalid values are rejected and re-asked; a pincode correction is handled in code
-  without another LLM call. Validation results and PII-masked extracted values are returned as `diagnostics` on each turn.
+  without another LLM call. Other missing fields are asked only once; a rejected pincode allows up to two further
+  correction attempts (persisted as `pincode_retries`) before handover. Validation results and PII-masked extracted values are returned as `diagnostics` on each turn.
 - **Outbound guardrail**: every outbound message is checked for money-off promises and internal reason codes / technical
   text and replaced with a safe template. "I never ordered this" enters the RTO-confirmation path with no argument.
 - **Replay harness** (`scripts/replay-samples.ts`, `src/agent/scorer.ts`): replays `docs/source/sample_conversations.jsonl`

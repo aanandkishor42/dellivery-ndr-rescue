@@ -70,6 +70,7 @@ export type AgentStateRecord = {
   collected: Record<string, unknown>;
   pendingAction: string | null;
   askedFor?: string | null;
+  pincodeRetries: number;
   redirectCount: number;
   optedOut: boolean;
   handedOver: boolean;

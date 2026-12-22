@@ -164,8 +164,9 @@ Running log of what AI generated and what I (developer) reviewed/changed. (Per A
 - `src/agent/scorer.ts`: `scoreConversation` returns `no_reply` for zero turns or exactly one `reminder` action, otherwise
   the last non-`none` action.
 - Regression tests in `tests/agent/{stateMachine,scorer,validators}.test.ts` and `tests/eval/routes.test.ts` covering NDR
-  defaults, targeted once-only asks + handover, `asked_for` persistence, `no_reply` scorer, gold/rejected sample pincodes,
-  and PII-masked diagnostics. Updated `README.md`, `ARCHITECTURE.md`, and this log.
+  defaults, targeted once-only asks + handover, `asked_for` persistence, `pincode_retries` persistence (a rejected
+  pincode allows up to two further correction attempts before handover), `no_reply` scorer, gold/rejected sample
+  pincodes, and PII-masked diagnostics. Updated `README.md`, `ARCHITECTURE.md`, and this log.
 
 **Human-reviewed/changed:**
 - User should run `npm run migrate` for `004_agent_ask_tracking.sql`, `npm test`, `npm run build`, then replay

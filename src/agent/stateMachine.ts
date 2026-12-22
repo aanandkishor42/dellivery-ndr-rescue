@@ -64,6 +64,7 @@ export type AgentState = {
   collected: CollectedFields;
   pendingAction: AgentOutcomeAction | null;
   askedFor: AddressField | null; // last genuinely missing address field asked once
+  pincodeRetries?: number; // rejected pincode submissions before human handover
   redirectCount: number;
   optedOut: boolean;
   handedOver: boolean;
@@ -133,11 +134,15 @@ export function initialAgentState(
     collected,
     pendingAction: null,
     askedFor: null,
+    pincodeRetries: 0,
     redirectCount: 0,
     optedOut: false,
     handedOver: false,
   };
 }
+
+// A rejected pincode allows up to MAX_PINCODE_RETRIES further attempts before any human handover.
+const MAX_PINCODE_RETRIES = 2;
 
 function buildSystemPrompt(todayIst: string, maxIst: string): string {
   return [
@@ -184,6 +189,7 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
     ...state,
     collected: { ...state.collected },
     askedFor: state.askedFor ?? null,
+    pincodeRetries: state.pincodeRetries ?? 0,
     phase: state.phase === "opened" ? "collecting" : state.phase,
   };
 
@@ -259,6 +265,16 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
     });
   };
 
+  // A rejected pincode allows up to MAX_PINCODE_RETRIES further attempts (the first
+  // rejection is followed by at least one more ask) before any human handover.
+  const rejectPincode = (handoverLanguage: SupportedLanguage): AgentTurnResult => {
+    const attempts = (state.pincodeRetries ?? 0) + 1;
+    if (attempts > MAX_PINCODE_RETRIES) return handOver(handoverLanguage);
+    next.pincodeRetries = attempts;
+    next.askedFor = "pincode";
+    return finish(TEMPLATES[handoverLanguage].askPincode, "none", "collecting");
+  };
+
   // Confirmation of a previously validated action -> ready_to_write (P4 executes writes).
   // Only a validated awaiting_confirmation phase may confirm; a rejected pincode stays in
   // collecting so "Yes, correct" cannot silently skip validation.
@@ -293,6 +309,7 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
       if (valid.ok) {
         next.collected = { ...next.collected, ...valid.value };
         next.askedFor = null;
+        next.pincodeRetries = 0;
         next.phase = "awaiting_confirmation";
         return finish(
           TEMPLATES[language].addressConfirm(
@@ -305,9 +322,7 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
           "awaiting_confirmation",
         );
       }
-      if (state.askedFor === "pincode") return handOver(language);
-      next.askedFor = "pincode";
-      return finish(TEMPLATES[language].askPincode, "none", "collecting");
+      return rejectPincode(language);
     }
   }
 
@@ -406,13 +421,15 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
     };
     if (!valid.ok) {
       next.pendingAction = "address_update";
-      // Ask only for the genuinely missing/invalid field, and never twice for the same field.
+      // A rejected pincode allows further attempts; other missing fields are asked only once.
+      if (valid.missingField === "pincode") return rejectPincode(replyLanguage);
       if (state.askedFor === valid.missingField) return handOver(replyLanguage);
       next.askedFor = valid.missingField;
       return finish(TEMPLATES[replyLanguage].askField(valid.missingField), "none", "collecting");
     }
     next.collected = { ...next.collected, ...valid.value };
     next.askedFor = null;
+    next.pincodeRetries = 0;
     next.pendingAction = "address_update";
     next.phase = "awaiting_confirmation";
     return finish(

@@ -47,6 +47,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       collected: seedCollectedFromAddress(input.existingAddress),
       pendingAction: null,
       askedFor: null,
+      pincodeRetries: 0,
       redirectCount: 0,
       optedOut: false,
       handedOver: false,
