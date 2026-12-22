@@ -3,12 +3,14 @@ services:
     name: dellivery-ndr-rescue
     runtime: node
     plan: free
-    buildCommand: npm install && npm run build
+    buildCommand: npm install --include=dev && npm run build
     startCommand: npm run migrate && npm run start
     healthCheckPath: /healthz
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: "22"
       - key: PORT
         value: 3000
       - key: DATABASE_URL

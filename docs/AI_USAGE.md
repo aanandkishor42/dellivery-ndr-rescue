@@ -79,3 +79,21 @@ Running log of what AI generated and what I (developer) reviewed/changed. (Per A
 **Notes:**
 - No real `.env` was read, printed, created, or edited by AI.
 - `npm test` (7 files, 35 tests) and `npm run build` passed; DB migration/connectivity to be run by user.
+
+## P2 fix — Production start path / Render build (2026-12-22)
+
+**Human issue found:**
+- Render build passed but `node dist/server.js` failed with `MODULE_NOT_FOUND` because `tsconfig.json` used `rootDir: "."` and included tests, emitting `dist/src/server.js`.
+
+**AI-generated:**
+- Added `tsconfig.build.json` (extends `tsconfig.json`, `rootDir: "src"`, `outDir: "dist"`, includes only `src`, excludes tests/scripts, types `["node"]` only).
+- Updated `package.json` build script to `tsc -p tsconfig.build.json` (kept `tsconfig.json` for editor/tests) and set `"engines": {"node": ">=20 <25"}`.
+- Updated `render.yaml`: `buildCommand: npm install --include=dev && npm run build`, kept `startCommand: npm run migrate && npm run start`, added `NODE_VERSION=22`.
+- Confirmed `src/server.ts` already listens on `env.PORT` (default 3000 via env validation) and host `0.0.0.0`.
+
+**Human-reviewed/changed:**
+- User should confirm Render service uses the updated build/start commands and Node 22.
+
+**Notes:**
+- No real `.env` was read, printed, created, or edited by AI.
+- `npm test` and `npm run build` passed; `dist/server.js` exists.
