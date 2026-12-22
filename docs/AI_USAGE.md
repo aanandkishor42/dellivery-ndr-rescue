@@ -97,3 +97,42 @@ Running log of what AI generated and what I (developer) reviewed/changed. (Per A
 **Notes:**
 - No real `.env` was read, printed, created, or edited by AI.
 - `npm test` and `npm run build` passed; `dist/server.js` exists.
+
+## P3 — Conversation agent core (2026-12-22)
+
+**Dataset analysis (shown to user before building):**
+- `docs/source/sample_conversations.jsonl`: 300 rows; fields `conversation_id, reason_code, language, city, brand, customer_turns, gold`;
+  gold fields `action, day_offset, slot, line1, landmark, pincode, must_reject_pincode, expected_behaviour`.
+- Gold actions: `reattempt 97, address_update 55, prepaid 31, rto 26, no_reply 21, close_politely 20, redirect 18, no_promise 17, opt_out 15`.
+- Languages `en 94, hinglish 88, hi 69, ta 49`; reason codes `CUSTOMER_NOT_REACHABLE 101, ADDRESS_ISSUE 70, FUTURE_DELIVERY_REQUESTED 47, CUSTOMER_REFUSED 45, COD_NOT_READY 37`.
+
+**AI-generated (this session):**
+- Env: `LLM_MODEL` and `LLM_FALLBACK_MODEL` are optional with no hard-coded defaults in `src/env.ts`; added to
+  `.env.example` and `render.yaml` as placeholders/`sync: false`; `GEMINI_API_KEY` not needed by `npm run migrate` or tests.
+- `src/llm/types.ts` + `src/llm/gemini.ts`: provider interface, token usage types, Gemini REST client with JSON mode,
+  429/500/503 transient status detection, model-name-only logging.
+- `src/agent/llmOutput.ts`: strict Zod schema for `{detected_language, intent, extracted:{slot,date,address_line1,landmark,city,pincode,payment_switch}, abuse, reply_text}`.
+- `src/agent/llmClient.ts`: one backoff + fallback model retry on transient errors, one JSON repair prompt on invalid JSON,
+  human-takeover flag on unrecoverable failure, aggregated token usage.
+- `src/lib/piiPrompt.ts`: reversible placeholder masking before any prompt, reusing `EMAIL_RE`/`PHONE_RE` exported from `src/lib/pii.ts`.
+- `src/agent/guards.ts` + `src/agent/templates.ts`: pre-LLM abuse/opt-out/off-topic/no-promise guards, confirmation/correction/not-ordered detection,
+  outbound promise/internal-text guardrail, multilingual templates (Hinglish Roman, Hindi Devanagari, Tamil script).
+- `src/agent/validators.ts`: code-owned IST date/slot and address/pincode validation (TMS read via `tmsPincodeChecker` only).
+- `src/agent/stateMachine.ts`: per-conversation state machine for all 5 reason codes; LLM extracts meaning and drafts text,
+  code decides state and sends a one-question confirmation before `ready_to_write`.
+- `src/agent/factory.ts`, `src/app.ts`, `src/eval/routes.ts`: route wiring into `POST /api/eval/conversations/{id}/messages`,
+  decrypting the TMS key only inside the pincode read path, logging model name + token usage, never exposing internal codes in replies.
+- `migrations/003_agent_state.sql`, `src/db/repo.ts`, `src/db/pgRepo.ts`, `src/db/memoryRepo.ts`: extended `conversation_state`
+  and added `agent_turns` to persist phase, extracted fields, outcome and per-turn model/token usage.
+- `scripts/replay-samples.ts`: `--limit` / `--delay-ms`, accuracy by language and reason code, extracted-field accuracy, token usage (not run by AI).
+- Unit tests: state machine (5 reason codes, confirmation, PII masking, language/script, guardrails), opt-out all languages,
+  validators, JSON repair, model fallback, PII-in-prompt, and route wiring/state+usage persistence.
+
+**Human-reviewed/changed:**
+- User should set `LLM_MODEL`, `LLM_FALLBACK_MODEL`, `GEMINI_API_KEY` in local `.env` and Render dashboard (names only here),
+  run `npm run migrate` for `003_agent_state.sql`, then run the replay script with `--limit 20 --delay-ms 200` first to save quota.
+
+**Notes:**
+- No real `.env` was read, printed, created, or edited by AI.
+- `npm test` (11 files, 76 tests) and `npm run build` passed; no DB migration, live server start, or replay script was run by AI.
+- P4 (TMS write-backs) was not started.

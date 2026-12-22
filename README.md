@@ -1,6 +1,6 @@
 # Dellivery NDR Rescue
 
-Pilot system to rescue failed COD shipments for Dellivery. Phase P2 is a deployed skeleton: eval hook endpoints, Postgres persistence, TMS client, DB-aware health check. No LLM or TMS writes yet.
+Pilot system to rescue failed COD shipments for Dellivery. P3 adds the conversation agent core (code-owned state machine, PII-masked Gemini JSON output, validation, confirmation, per-turn usage). No TMS writes yet (P4).
 
 ## Stack
 
@@ -33,9 +33,10 @@ Health check: `GET http://localhost:3000/healthz` (checks DB; returns 503 if DB 
 - `TMS_RATE_LIMIT_PER_MIN`
 - `TMS_KEY_ENCRYPTION_SECRET` (required, 32+ characters; set in `render.yaml` as `sync: false`)
 - `EVAL_HOOKS_ENABLED`
-- `LLM_PROVIDER`
-- `LLM_MODEL`
-- `GEMINI_API_KEY`
+- `LLM_PROVIDER` (`gemini`)
+- `LLM_MODEL` (primary model name, from your environment; no hard-coded default)
+- `LLM_FALLBACK_MODEL` (fallback model name, from your environment; no hard-coded default)
+- `GEMINI_API_KEY` (required only for live LLM calls / replay; not required by `npm run migrate` or `npm test`)
 - `LOG_LEVEL`
 - `REMINDER_DELAY_MINUTES_DEFAULT`
 
@@ -55,7 +56,12 @@ Reads `GET /v1/ndr?awb=...` from TMS using the request's `tms_api_key`, creates 
 Body: `{"text": "..."}`  
 Response: `{"messages": [{"text": "..."}]}`
 
-Persists the customer message and returns a placeholder structured reply. No TMS writes yet (P4).
+Runs one turn of the P3 conversation agent and returns a safe reply in the customer's language/script. Code (not the LLM) owns the state machine and validates dates/slots/pincodes before asking the customer to confirm; only after confirmation does the state become `ready_to_write`. No TMS writes yet (P4). Persists agent state, extracted fields, and per-turn model name/token usage.
+
+To replay the labelled sample set against the live LLM (run this yourself; it spends quota):
+```powershell
+npx tsx scripts/replay-samples.ts --limit 20 --delay-ms 200
+```
 
 Errors are JSON: bad body = 400, unknown conversation = 404, TMS 401/404 = matching 4xx, TMS down = 502. No keys or stack traces are returned.
 

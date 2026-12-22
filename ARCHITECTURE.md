@@ -1,6 +1,6 @@
-# Architecture notes (P2 + encrypted-key fix)
+# Architecture notes (P3 conversation agent core)
 
-Status: P2 deployed skeleton. No LLM, state machine, TMS writes, reminders, or ops console yet. These notes will be expanded in P8.
+Status: P2 deployed skeleton + P3 agent core. No TMS writes, reminders, or ops console yet. These notes will be expanded in P8.
 
 ## System overview
 
@@ -10,6 +10,8 @@ flowchart LR
   Eval -->|POST /api/eval/conversations/:id/messages*| App
   Monitor[Uptime monitor] -->|GET /healthz| App
   App -->|GET /v1/ndr?awb=...| TMS[TMS sandbox]
+  App -->|GET /v1/pincodes/:pincode| TMS
+  App -->|PII-masked JSON prompts| LLM[Gemini primary / fallback]
   App -->|SQL| DB[(Neon Postgres)]
   App -.->|P4+: write-backs / reminders| TMS
 ```
@@ -24,7 +26,13 @@ flowchart LR
     `reason_code`, `language`, `status`, `created_at`, `updated_at`,
     `last_customer_message_at`, `last_agent_message_at`.
 - `messages`: `id`, `conversation_id`, `role`, `text`, `language`, `metadata`, `created_at`.
-- `conversation_state`, `event_timeline`, `idempotency_ledger` (schema ready, unused in P2).
+- `conversation_state` (`001_init.sql`, extended by `003_agent_state.sql`): `state` (agent phase),
+  `reason_code`, `language`, `collected` (validated fields), `pending_action`, `redirect_count`,
+  `opted_out`, `handed_over`, `outcome_action`, `outcome_status`, `updated_at`.
+- `agent_turns` (`003_agent_state.sql`): one row per agent turn with `turn_index`, `model`
+  (model name only), prompt/completion/total tokens, `fallback_used`, `handed_over`, `outcome_action`.
+  Used for the cost-per-rescued-shipment metric.
+- `event_timeline`, `actions_ledger` (ledger ready for P4 writes).
 
 ## TMS API key at rest
 
@@ -44,7 +52,33 @@ flowchart LR
 - **Rotation caveat**: changing `TMS_KEY_ENCRYPTION_SECRET` makes existing stored keys undecryptable;
   key rotation/migration is not implemented in P2.
 
-## Sequence: one eval conversation (P2)
+## P3 conversation agent core
+
+- **Code owns state** (`src/agent/stateMachine.ts`): phases `opened -> collecting -> awaiting_confirmation -> ready_to_write`,
+  plus `closed_opted_out`, `closed_abuse`, `handed_over`. The LLM only extracts meaning and drafts reply text;
+  the state machine decides every transition for all 5 real reason codes. P4 will execute writes for `ready_to_write`.
+- **Pre-LLM guards** (`src/agent/guards.ts`): abuse -> polite close with no engagement (checked before opt-out so
+  "stop wasting my time" is abuse, not opt-out), opt-out -> `closed_opted_out` (never RTO), refund/discount request ->
+  `no_promise`, off-topic -> at most one polite redirect. Multilingual: English, Hindi (Devanagari/Roman),
+  Tamil (script/Roman), Hinglish.
+- **PII masking** (`src/lib/piiPrompt.ts`, reusing `src/lib/pii.ts`): names, phones, emails, address lines, landmarks,
+  cities and pincodes are replaced by stable placeholders (`[NAME_1]`, `[ADDRESS_LINE1_1]`, ...) before the prompt.
+  The LLM never sees real PII; code restores placeholders before validation.
+- **Provider / resilience** (`src/llm/gemini.ts`, `src/agent/llmClient.ts`, `src/agent/factory.ts`): strict Zod-validated
+  JSON (`src/agent/llmOutput.ts`); invalid JSON gets one repair prompt (with validation issue paths only), then a safe
+  templated fallback in the customer's language with human takeover. Primary 429/500/503 -> one backoff -> same request
+  on `LLM_FALLBACK_MODEL` -> templated fallback + human takeover if that also fails. Model names come from env, never
+  hard-coded; only model names and token counts are logged/stored.
+- **Validation in code** (`src/agent/validators.ts`, `src/lib/time.ts`): IST date today..+3 (not Sunday), slot
+  `morning|afternoon|evening`, 6-digit pincode + `GET /v1/pincodes/{pincode}` valid and serviceable, address requires
+  line1/landmark/city/pincode. Invalid values are rejected and re-asked; a pincode correction is handled in code
+  without another LLM call.
+- **Outbound guardrail**: every outbound message is checked for money-off promises and internal reason codes / technical
+  text and replaced with a safe template. "I never ordered this" enters the RTO-confirmation path with no argument.
+- **Replay harness** (`scripts/replay-samples.ts`): replays `docs/source/sample_conversations.jsonl` through the agent
+  with `--limit` and `--delay-ms`, printing accuracy by language/reason, field accuracy, and token usage.
+
+## Sequence: one eval conversation (P2 + P3 agent)
 
 ```mermaid
 sequenceDiagram
@@ -60,8 +94,13 @@ sequenceDiagram
   A->>D: INSERT conversation (tenant_key, tms_key_encrypted) + opening message
   A-->>E: {conversation_id, messages:[{text}]}
   E->>A: POST /api/eval/conversations/:id/messages {text}
-  A->>D: load conversation by id (tenant scoped)
-  A->>D: persist customer message + placeholder agent reply
+  A->>D: load conversation by id (tenant scoped) + agent state
+  A->>A: pre-LLM guards -> PII mask -> Gemini JSON -> validate -> confirm
+  opt address_update
+    A->>D: loadConversationTmsKey (only inside TMS call path)
+    A->>T: GET /v1/pincodes/:pincode
+  end
+  A->>D: persist customer + agent messages, agent state, agent_turns usage
   A-->>E: {messages:[{text}]}
 ```
 
@@ -81,5 +120,9 @@ Every `POST /api/eval/conversations` creates a **fresh** conversation (new UUID)
 - Trade-off: storing encrypted credentials raises the importance of `TMS_KEY_ENCRYPTION_SECRET`
   custody (Render secret, never committed); in exchange, background work after the start request works.
   `TMS_KEY_ENCRYPTION_SECRET` is required even for `npm run migrate` via `loadEnv`.
-- Next (not started): P3 agent/state machine/LLM/structured outcomes; P4 will use
-  `loadConversationTmsKey` inside the TMS write-back/reminder call path.
+- P3 trade-offs: regex-based PII masking + multilingual guard patterns keep the agent deterministic and cheap,
+  but unusual address formats or novel opt-out phrasing may still reach the LLM or need broader patterns; the replay
+  harness uses a local pincode checker matching the TMS sandbox rule (6 digits, not `999999`) since sample rows carry
+  no TMS key.
+- Next (not started): P4 will consume `ready_to_write` outcomes and use `loadConversationTmsKey` inside the TMS
+  write-back/reminder call path with mandatory idempotency keys and read-after-write verification.
