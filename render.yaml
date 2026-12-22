@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: dellivery-ndr-rescue
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm run migrate && npm run start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3000
+      - key: DATABASE_URL
+        sync: false # set in Render dashboard to Neon connection string
+      - key: TMS_BASE_URL
+        value: https://d2fx6o52qv8n2b.cloudfront.net
+      - key: TMS_RATE_LIMIT_PER_MIN
+        value: "30"
+      - key: EVAL_HOOKS_ENABLED
+        value: "true"
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: LLM_MODEL
+        value: gemini-2.0-flash
+      - key: GEMINI_API_KEY
+        sync: false # set in Render dashboard
+      - key: LOG_LEVEL
+        value: info
+      - key: REMINDER_DELAY_MINUTES_DEFAULT
+        value: "30"
