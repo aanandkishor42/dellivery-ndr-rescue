@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
 import type { ConversationRepo, HealthChecker } from "../db/repo.js";
-import { tenantKeyFromApiKey } from "../lib/tenant.js";
+import { encryptTmsKeyForConversation } from "../lib/tmsKeyStore.js";
 import { TmsClientRegistry, TmsHttpError } from "../tms/index.js";
 import { getOpeningMessage, normalizeLanguage } from "../conversations/opening.js";
 import type { TmsNdrItem } from "../tms/types.js";
@@ -18,7 +18,7 @@ const messageSchema = z.object({
 type EvalDeps = {
   tmsRegistry: TmsClientRegistry;
   repo: ConversationRepo & HealthChecker;
-  env: { EVAL_HOOKS_ENABLED: boolean };
+  env: { EVAL_HOOKS_ENABLED: boolean; TMS_KEY_ENCRYPTION_SECRET: string };
 };
 
 function errorJson(reply: FastifyReply, status: number, code: string, message: string) {
@@ -46,7 +46,10 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
     }
 
     const { awb, tms_api_key: apiKey } = parsed.data;
-    const tenantKey = tenantKeyFromApiKey(apiKey);
+    const { tenantKey, tmsKeyEncrypted } = encryptTmsKeyForConversation(
+      apiKey,
+      deps.env.TMS_KEY_ENCRYPTION_SECRET,
+    );
 
     let ndr: TmsNdrItem | undefined;
     try {
@@ -89,6 +92,7 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
     try {
       const conv = await deps.repo.createConversation({
         tenantKey,
+        tmsKeyEncrypted,
         awb: ndr.awb ?? awb,
         ndrId: ndr.ndr_id ?? null,
         brand: ndr.brand ?? null,

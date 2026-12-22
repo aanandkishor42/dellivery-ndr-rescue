@@ -41,12 +41,13 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       await client.query("BEGIN");
       const convRes = await client.query(
         `INSERT INTO conversations
-          (id, tenant_key, awb, ndr_id, brand, reason_code, language, status, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,'awaiting_customer',$8,$8)
+          (id, tenant_key, tms_key_encrypted, awb, ndr_id, brand, reason_code, language, status, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'awaiting_customer',$9,$9)
          RETURNING id, tenant_key, awb, ndr_id, brand, reason_code, language, status, created_at`,
         [
           id,
           input.tenantKey,
+          input.tmsKeyEncrypted,
           input.awb,
           input.ndrId ?? null,
           input.brand ?? null,
@@ -98,6 +99,17 @@ export class PgRepo implements ConversationRepo, HealthChecker {
         );
     if (res.rows.length === 0) return null;
     return mapConversation(res.rows[0] as Record<string, unknown>);
+  }
+
+  async getEncryptedTmsKey(conversationId: string, tenantKey?: string): Promise<string | null> {
+    const res = tenantKey
+      ? await this.pool.query(
+          `SELECT tms_key_encrypted FROM conversations WHERE id = $1 AND tenant_key = $2`,
+          [conversationId, tenantKey],
+        )
+      : await this.pool.query(`SELECT tms_key_encrypted FROM conversations WHERE id = $1`, [conversationId]);
+    if (res.rows.length === 0) return null;
+    return (res.rows[0]?.tms_key_encrypted as string | null) ?? null;
   }
 
   async appendMessage(input: AppendMessageInput): Promise<MessageRecord> {

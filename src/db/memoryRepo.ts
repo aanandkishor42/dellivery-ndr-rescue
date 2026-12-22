@@ -10,6 +10,7 @@ import type {
 
 export class InMemoryRepo implements ConversationRepo, HealthChecker {
   readonly conversations = new Map<string, ConversationRecord>();
+  readonly encryptedKeys = new Map<string, string>();
   readonly messages: MessageRecord[] = [];
   private messageId = 1;
   dbHealthy = true;
@@ -32,6 +33,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       createdAt: now,
     };
     this.conversations.set(conv.id, conv);
+    this.encryptedKeys.set(conv.id, input.tmsKeyEncrypted);
     this.messages.push({
       id: this.messageId++,
       conversationId: conv.id,
@@ -48,6 +50,12 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     if (!conv) return null;
     if (tenantKey && conv.tenantKey !== tenantKey) return null;
     return conv;
+  }
+
+  async getEncryptedTmsKey(conversationId: string, tenantKey?: string): Promise<string | null> {
+    const conv = await this.getConversation(conversationId, tenantKey);
+    if (!conv) return null;
+    return this.encryptedKeys.get(conversationId) ?? null;
   }
 
   async appendMessage(input: AppendMessageInput): Promise<MessageRecord> {

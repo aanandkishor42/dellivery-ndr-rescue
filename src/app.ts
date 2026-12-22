@@ -4,6 +4,7 @@ import { PgRepo } from "./db/pgRepo.js";
 import type { ConversationRepo, HealthChecker } from "./db/repo.js";
 import { TmsClientRegistry } from "./tms/registry.js";
 import { registerEvalRoutes } from "./eval/routes.js";
+import { maskSecretsInError } from "./lib/crypto.js";
 
 export type BuildAppOptions = {
   env: Env;
@@ -32,8 +33,12 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     });
 
   app.setErrorHandler((err, _request, reply) => {
-    // Never leak stack traces or secrets.
-    app.log.error({ err: { message: err instanceof Error ? err.message : "unknown" } }, "request failed");
+    // Never leak stack traces, keys, ciphertext, or the encryption secret.
+    const safeMessage = maskSecretsInError(
+      err instanceof Error ? err.message : "unknown",
+      env.TMS_KEY_ENCRYPTION_SECRET,
+    );
+    app.log.error({ err: { message: safeMessage } }, "request failed");
     reply.code(500).send({ error: { code: "INTERNAL", message: "Internal server error" } });
   });
 

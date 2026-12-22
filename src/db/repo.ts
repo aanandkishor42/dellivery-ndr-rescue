@@ -23,6 +23,7 @@ export type MessageRecord = {
 
 export type CreateConversationInput = {
   tenantKey: string;
+  tmsKeyEncrypted: string; // ciphertext only; never plaintext
   awb: string;
   ndrId?: string | null;
   brand?: string | null;
@@ -44,6 +45,7 @@ export type AppendMessageInput = {
 export interface ConversationRepo {
   createConversation(input: CreateConversationInput): Promise<ConversationRecord>;
   getConversation(id: string, tenantKey?: string): Promise<ConversationRecord | null>;
+  getEncryptedTmsKey(conversationId: string, tenantKey?: string): Promise<string | null>;
   appendMessage(input: AppendMessageInput): Promise<MessageRecord>;
   listMessages(conversationId: string, tenantKey?: string): Promise<MessageRecord[]>;
 }
