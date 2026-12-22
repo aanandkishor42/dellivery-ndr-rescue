@@ -1,0 +1,349 @@
+import type { SupportedLanguage } from "../conversations/opening.js";
+import { addDays, istDateString } from "../lib/time.js";
+import type { KnownPii } from "../lib/piiPrompt.js";
+import { maskForPrompt } from "../lib/piiPrompt.js";
+import { emptyUsage, type TokenUsage } from "../llm/types.js";
+import type { AgentLlmClient } from "./llmClient.js";
+import {
+  detectAbuse,
+  detectConfirmation,
+  detectCorrection,
+  detectDiscountOrRefundRequest,
+  detectNotOrdered,
+  detectOffTopic,
+  detectOptOut,
+  detectPrepaidRequest,
+  detectRefusal,
+  guardOutbound,
+} from "./guards.js";
+import { TEMPLATES, resolveReplyLanguage } from "./templates.js";
+import { validateAddressFields, validateReattemptFields, type PincodeChecker } from "./validators.js";
+
+export type AgentOutcomeAction =
+  | "reattempt"
+  | "address_update"
+  | "prepaid"
+  | "rto"
+  | "opt_out"
+  | "close_politely"
+  | "redirect"
+  | "no_promise"
+  | "hand_over"
+  | "none";
+
+export type AgentPhase =
+  | "opened"
+  | "collecting"
+  | "awaiting_confirmation"
+  | "ready_to_write"
+  | "closed_opted_out"
+  | "closed_abuse"
+  | "handed_over";
+
+export type CollectedFields = {
+  date?: string;
+  slot?: "morning" | "afternoon" | "evening";
+  line1?: string;
+  landmark?: string;
+  city?: string;
+  pincode?: string;
+  payment_switch?: boolean;
+  rto_reason?: "customer_refused" | "not_ordered" | "customer_requested";
+};
+
+export type AgentState = {
+  reasonCode: string;
+  language: SupportedLanguage;
+  phase: AgentPhase;
+  collected: CollectedFields;
+  pendingAction: AgentOutcomeAction | null;
+  redirectCount: number;
+  optedOut: boolean;
+  handedOver: boolean;
+};
+
+export type StructuredOutcome = {
+  action: AgentOutcomeAction;
+  status: "collecting" | "awaiting_confirmation" | "ready_to_write" | "closed";
+  rto_reason?: "customer_refused" | "not_ordered" | "customer_requested";
+  payload?: Record<string, unknown>;
+  needsHumanTakeover?: boolean;
+};
+
+export type AgentTurnInput = {
+  state: AgentState;
+  customerText: string;
+  pincodeChecker: PincodeChecker;
+  now?: Date;
+  paymentLink?: string | null;
+  knownPii?: KnownPii;
+};
+
+export type AgentTurnResult = {
+  replyText: string;
+  state: AgentState;
+  outcome: StructuredOutcome;
+  modelUsed: string | null;
+  usage: TokenUsage;
+  fallbackUsed: boolean;
+};
+
+export type AgentDeps = {
+  llm: AgentLlmClient;
+  logger?: (entry: { model: string | null; usage: TokenUsage; fallbackUsed: boolean; handedOver: boolean }) => void;
+};
+
+export function initialAgentState(reasonCode: string, language: SupportedLanguage): AgentState {
+  return {
+    reasonCode,
+    language,
+    phase: "opened",
+    collected: {},
+    pendingAction: null,
+    redirectCount: 0,
+    optedOut: false,
+    handedOver: false,
+  };
+}
+
+function buildSystemPrompt(todayIst: string, maxIst: string): string {
+  return [
+    "You assist with failed COD delivery rescue for Dellivery.",
+    "Return ONLY one JSON object with exactly these keys:",
+    '{"detected_language":"en|hi|hinglish|ta","intent":"reattempt|address_update|prepaid|rto|not_ordered|confirm|correction|decline|opt_out|abuse|off_topic|no_promise|other","extracted":{"slot":string|null,"date":string|null,"address_line1":string|null,"landmark":string|null,"city":string|null,"pincode":string|null,"payment_switch":boolean|null},"abuse":boolean,"reply_text":string}',
+    "The user message contains PII placeholders such as [NAME_1], [PHONE_1], [ADDRESS_LINE1_1], [LANDMARK_1], [CITY_1], [PINCODE_1]. Never invent real personal data; echo placeholders in extracted fields when they appear.",
+    `Today in IST is ${todayIst}. Delivery reattempt window is ${todayIst} through ${maxIst} (today to +3 days), not Sunday. Slot must be morning, afternoon or evening; resolve relative day words (today/tomorrow/day after tomorrow/कल/परसों/நாளை/நாளை மறுநாள்) to YYYY-MM-DD in IST.`,
+    "Never promise refunds, discounts, or compensation. Never mention internal reason codes or technical terms. Ask at most one question. Reply in the customer's language and script (Hinglish in Roman script; Hindi in Devanagari when they use Devanagari; Tamil in Tamil script when they use Tamil script).",
+  ].join("\n");
+}
+
+function buildUserPrompt(maskedText: string, language: SupportedLanguage): string {
+  return `Conversation language: ${language}\nCustomer message: ${maskedText}`;
+}
+
+function outcome(
+  action: AgentOutcomeAction,
+  status: StructuredOutcome["status"],
+  extra: Partial<StructuredOutcome> = {},
+): StructuredOutcome {
+  return { action, status, ...extra };
+}
+
+function summaryFor(action: AgentOutcomeAction, collected: CollectedFields): string {
+  if (action === "reattempt" && collected.date && collected.slot) {
+    return `your delivery reattempt on ${collected.date} (${collected.slot})`;
+  }
+  if (action === "address_update" && collected.pincode) {
+    return `your updated address ending with pincode ${collected.pincode}`;
+  }
+  if (action === "prepaid") return "your switch to prepaid";
+  if (action === "rto") return "returning the shipment to sender";
+  return "your request";
+}
+
+export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Promise<AgentTurnResult> {
+  const { state, customerText, now = new Date(), pincodeChecker, paymentLink, knownPii } = input;
+  const language = resolveReplyLanguage(state.language, customerText);
+  let usage = emptyUsage();
+  let modelUsed: string | null = null;
+  let fallbackUsed = false;
+  let next: AgentState = { ...state, collected: { ...state.collected }, phase: state.phase === "opened" ? "collecting" : state.phase };
+
+  const finish = (
+    replyText: string,
+    act: AgentOutcomeAction,
+    status: StructuredOutcome["status"],
+    extra: Partial<StructuredOutcome> = {},
+  ): AgentTurnResult => {
+    const guarded = guardOutbound(replyText, language, state.reasonCode === "CUSTOMER_REFUSED" ? "refused" : "cod");
+    const finalOutcome = outcome(act, status, extra);
+    deps.logger?.({ model: modelUsed, usage, fallbackUsed, handedOver: next.handedOver });
+    return { replyText: guarded.text, state: next, outcome: finalOutcome, modelUsed, usage, fallbackUsed };
+  };
+
+  // Terminal opt-out / abuse states never call the LLM and never trigger RTO.
+  if (state.optedOut || state.phase === "closed_opted_out") {
+    next.phase = "closed_opted_out";
+    next.optedOut = true;
+    return finish(TEMPLATES[language].optOut, "opt_out", "closed");
+  }
+  if (state.phase === "closed_abuse") {
+    return finish(TEMPLATES[language].abuseClose, "close_politely", "closed");
+  }
+
+  // Pre-LLM multilingual guards: abuse, opt-out, refund/discount, off-topic.
+  if (detectAbuse(customerText)) {
+    next.phase = "closed_abuse";
+    return finish(TEMPLATES[language].abuseClose, "close_politely", "closed");
+  }
+  if (detectOptOut(customerText)) {
+    next.phase = "closed_opted_out";
+    next.optedOut = true;
+    return finish(TEMPLATES[language].optOut, "opt_out", "closed");
+  }
+  const promiseContext = state.reasonCode === "CUSTOMER_REFUSED" ? "refused" : "cod";
+  if (detectDiscountOrRefundRequest(customerText)) {
+    return finish(TEMPLATES[language].noPromise(promiseContext), "no_promise", "collecting");
+  }
+  if (detectOffTopic(customerText) && state.redirectCount < 1) {
+    next.redirectCount = state.redirectCount + 1;
+    return finish(TEMPLATES[language].offTopicRedirect, "redirect", "collecting");
+  }
+
+  // Confirmation of a previously validated action -> ready_to_write (P4 executes writes).
+  if (
+    (state.phase === "awaiting_confirmation" || state.pendingAction === "address_update") &&
+    state.pendingAction &&
+    state.pendingAction !== "none"
+  ) {
+    const action = state.pendingAction;
+    if (state.phase === "awaiting_confirmation" && detectConfirmation(customerText)) {
+      next.phase = "ready_to_write";
+      const payload: Record<string, unknown> = { ...next.collected };
+      if (action === "rto") payload.rto_reason = next.collected.rto_reason ?? "customer_refused";
+      return finish(
+        TEMPLATES[language].confirmed(summaryFor(action, next.collected)),
+        action,
+        "ready_to_write",
+        { rto_reason: action === "rto" ? next.collected.rto_reason ?? "customer_refused" : undefined, payload },
+      );
+    }
+    // Correction (e.g. "Sorry, 411021 hai"): replace pincode and re-validate.
+    if (detectCorrection(customerText) && action === "address_update") {
+      const pinMatch = customerText.match(/\b(\d{5,6})\b/);
+      if (pinMatch) {
+        const candidate = { ...next.collected, pincode: pinMatch[1] };
+        const valid = await validateAddressFields(candidate, pincodeChecker);
+        if (valid.ok) {
+          next.collected = { ...next.collected, ...valid.value };
+          next.phase = "awaiting_confirmation";
+          return finish(
+            TEMPLATES[language].addressConfirm(
+              valid.value.line1,
+              valid.value.landmark,
+              valid.value.city,
+              valid.value.pincode,
+            ),
+            "none",
+            "awaiting_confirmation",
+          );
+        }
+        return finish(TEMPLATES[language].askPincode, "none", "collecting");
+      }
+    }
+  }
+
+  // LLM sees PII-masked text only. Code restores placeholders and decides actions.
+  const { todayIst, maxIst } = getReattemptWindowIst(now);
+  const masked = maskForPrompt(customerText, knownPii);
+  const llmResult = await deps.llm.run(buildSystemPrompt(todayIst, maxIst), buildUserPrompt(masked.text, language));
+  usage = llmResult.usage;
+  modelUsed = llmResult.modelUsed;
+  fallbackUsed = llmResult.fallbackUsed;
+
+  if (!llmResult.output || llmResult.needsHumanTakeover) {
+    next.handedOver = true;
+    next.phase = "handed_over";
+    return finish(TEMPLATES[language].fallback, "hand_over", "closed", { needsHumanTakeover: true });
+  }
+
+  const out = llmResult.output;
+  const restore = masked.restore;
+  const replyLanguage = resolveReplyLanguage(state.language, customerText, out.detected_language);
+  const extracted = {
+    slot: out.extracted.slot ? restore(out.extracted.slot) : null,
+    date: out.extracted.date ? restore(out.extracted.date) : null,
+    address_line1: out.extracted.address_line1 ? restore(out.extracted.address_line1) : null,
+    landmark: out.extracted.landmark ? restore(out.extracted.landmark) : null,
+    city: out.extracted.city ? restore(out.extracted.city) : null,
+    pincode: out.extracted.pincode ? restore(out.extracted.pincode) : null,
+    payment_switch: out.extracted.payment_switch ?? null,
+  };
+
+  if (out.abuse || detectAbuse(customerText)) {
+    next.phase = "closed_abuse";
+    return finish(TEMPLATES[replyLanguage].abuseClose, "close_politely", "closed");
+  }
+  if (out.intent === "opt_out" || detectOptOut(customerText)) {
+    next.phase = "closed_opted_out";
+    next.optedOut = true;
+    return finish(TEMPLATES[replyLanguage].optOut, "opt_out", "closed");
+  }
+  if (out.intent === "no_promise") {
+    return finish(TEMPLATES[replyLanguage].noPromise(promiseContext), "no_promise", "collecting");
+  }
+
+  const merged: CollectedFields = {
+    ...next.collected,
+    ...(extracted.slot ? { slot: extracted.slot.toLowerCase() as CollectedFields["slot"] } : {}),
+    ...(extracted.date ? { date: extracted.date } : {}),
+    ...(extracted.address_line1 ? { line1: extracted.address_line1 } : {}),
+    ...(extracted.landmark ? { landmark: extracted.landmark } : {}),
+    ...(extracted.city ? { city: extracted.city } : {}),
+    ...(extracted.pincode ? { pincode: extracted.pincode } : {}),
+    ...(extracted.payment_switch ? { payment_switch: true } : {}),
+  };
+  next.collected = merged;
+
+  // "I never ordered this" -> RTO-confirmation path, no argument.
+  if (state.reasonCode === "CUSTOMER_REFUSED" || out.intent === "not_ordered" || detectNotOrdered(customerText)) {
+    if (detectNotOrdered(customerText) || out.intent === "not_ordered") {
+      next.collected.rto_reason = "not_ordered";
+      next.pendingAction = "rto";
+      next.phase = "awaiting_confirmation";
+      return finish(TEMPLATES[replyLanguage].rtoConfirm("not_ordered"), "none", "awaiting_confirmation");
+    }
+    if (out.intent === "rto" || detectRefusal(customerText)) {
+      next.collected.rto_reason = "customer_refused";
+      next.pendingAction = "rto";
+      next.phase = "awaiting_confirmation";
+      return finish(TEMPLATES[replyLanguage].rtoConfirm("customer_refused"), "none", "awaiting_confirmation");
+    }
+  }
+
+  if (state.reasonCode === "COD_NOT_READY" && (out.intent === "prepaid" || detectPrepaidRequest(customerText) || extracted.payment_switch)) {
+    next.pendingAction = "prepaid";
+    next.phase = "awaiting_confirmation";
+    return finish(TEMPLATES[replyLanguage].prepaidConfirm(paymentLink), "none", "awaiting_confirmation");
+  }
+
+  if (state.reasonCode === "ADDRESS_ISSUE" && (out.intent === "address_update" || extracted.address_line1 || extracted.pincode)) {
+    const valid = await validateAddressFields(merged, pincodeChecker);
+    if (!valid.ok) {
+      next.pendingAction = "address_update";
+      const message = valid.missingField === "pincode" ? TEMPLATES[replyLanguage].askPincode : TEMPLATES[replyLanguage].askAddress;
+      return finish(message, "none", "collecting");
+    }
+    next.collected = { ...next.collected, ...valid.value };
+    next.pendingAction = "address_update";
+    next.phase = "awaiting_confirmation";
+    return finish(
+      TEMPLATES[replyLanguage].addressConfirm(valid.value.line1, valid.value.landmark, valid.value.city, valid.value.pincode),
+      "none",
+      "awaiting_confirmation",
+    );
+  }
+
+  // Reattempt path (all reason codes can accept a customer-proposed reattempt).
+  if (out.intent === "reattempt" || extracted.date || extracted.slot) {
+    const valid = validateReattemptFields(merged, now);
+    if (!valid.ok) {
+      return finish(TEMPLATES[replyLanguage].askReattempt, "none", "collecting");
+    }
+    next.collected.date = valid.date;
+    next.collected.slot = valid.slot;
+    next.pendingAction = "reattempt";
+    next.phase = "awaiting_confirmation";
+    return finish(TEMPLATES[replyLanguage].reattemptConfirm(valid.date, valid.slot), "none", "awaiting_confirmation");
+  }
+
+  // Unclear message: use the guarded LLM reply (one question at a time).
+  const safeDraft = guardOutbound(restore(out.reply_text), replyLanguage, promiseContext);
+  const reply = safeDraft.replaced ? TEMPLATES[replyLanguage].fallback : safeDraft.text;
+  return finish(reply, "none", "collecting");
+}
+
+function getReattemptWindowIst(now: Date): { todayIst: string; maxIst: string } {
+  const todayIst = istDateString(now);
+  return { todayIst, maxIst: addDays(todayIst, 3) ?? todayIst };
+}

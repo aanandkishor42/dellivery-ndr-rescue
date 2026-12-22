@@ -1,0 +1,136 @@
+import type { SupportedLanguage } from "../conversations/opening.js";
+
+export type TemplateSet = {
+  optOut: string;
+  abuseClose: string;
+  offTopicRedirect: string;
+  noPromise: (context: "cod" | "refused") => string;
+  fallback: string;
+  askReattempt: string;
+  askAddress: string;
+  askPincode: string;
+  reattemptConfirm: (date: string, slot: string) => string;
+  addressConfirm: (line1: string, landmark: string, city: string, pincode: string) => string;
+  prepaidConfirm: (paymentLink?: string | null) => string;
+  rtoConfirm: (reason: "customer_refused" | "not_ordered" | "customer_requested") => string;
+  confirmed: (summary: string) => string;
+  humanTakeover: string;
+};
+
+export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
+  en: {
+    optOut: "Understood. You will not receive any more messages from us about this delivery.",
+    abuseClose: "I'm sorry this has been frustrating. I'll close this conversation now. You can reach our support team if you need help.",
+    offTopicRedirect: "I can only help with your delivery here. Could you let me know when a good time for delivery would be?",
+    noPromise: (context) =>
+      context === "cod"
+        ? "I can't promise a refund, discount, or compensation. You can choose a reattempt or switch to prepaid for this order."
+        : "I can't promise a refund, discount, or compensation. You can choose a reattempt or have the order returned to sender.",
+    fallback: "Thank you for your message. Could you tell me your preferred delivery day (today to next 3 days, not Sunday) and slot (morning, afternoon, or evening)?",
+    askReattempt: "Please share one preferred day (today to next 3 days, not Sunday) and slot (morning, afternoon, or evening).",
+    askAddress: "Please share your full address with house/flat number, landmark, city, and 6-digit pincode.",
+    askPincode: "That pincode doesn't look right. Please share a valid 6-digit serviceable pincode.",
+    reattemptConfirm: (date, slot) => `Shall I confirm a delivery reattempt for ${date} (${slot})? Please reply Yes to confirm.`,
+    addressConfirm: (line1, landmark, city, pincode) =>
+      `Shall I update your delivery address to ${line1}, near ${landmark}, ${city} - ${pincode}? Please reply Yes to confirm.`,
+    prepaidConfirm: (paymentLink) =>
+      paymentLink
+        ? `Shall I switch this order to prepaid? Your payment link is ${paymentLink}. Please reply Yes to confirm.`
+        : "Shall I switch this order to prepaid? Please reply Yes to confirm.",
+    rtoConfirm: (reason) =>
+      reason === "not_ordered"
+        ? "I understand you did not place this order. Shall I confirm the return of the shipment to sender? Please reply Yes to confirm."
+        : "I understand you don't want this delivery. Shall I confirm the return of the shipment to sender? Please reply Yes to confirm.",
+    confirmed: (summary) => `Confirmed: ${summary} No further action is needed from you right now.`,
+    humanTakeover: "Thank you for your message. A member of our team will review this and follow up with you.",
+  },
+  hinglish: {
+    optOut: "Samajh gaya. Aapko is delivery ke baare mein aur koi message nahi bheja jayega.",
+    abuseClose: "Maaf kijiye, aapko blockage hua. Main is baat cheet ko yahin band karta hoon. Madad chahiye to hamari support team se sampark kar sakte hain.",
+    offTopicRedirect: "Yahaan main sirf aapki delivery ke baare mein madad kar sakta hoon. Delivery ka achha time batayega kya?",
+    noPromise: (context) =>
+      context === "cod"
+        ? "Main refund, discount ya compensation ka promise nahi kar sakta. Aap reattempt choose kar sakte hain ya prepaid switch kar sakte hain."
+        : "Main refund, discount ya compensation ka promise nahi kar sakta. Aap reattempt choose kar sakte hain ya order wapas bhejwa sakte hain.",
+    fallback: "Aapka message mil gaya. Delivery ke liye kaunsa din (aaj se agle 3 din, Sunday nahi) aur slot (morning/afternoon/evening) sahi rahega?",
+    askReattempt: "Kripya ek din (aaj se agle 3 din, Sunday nahi) aur slot (morning/afternoon/evening) batayein.",
+    askAddress: "Kripya poora address bhejiye: house/flat number, landmark, city aur 6-digit pincode.",
+    askPincode: "Ye pincode sahi nahi lag raha. Kripya valid 6-digit serviceable pincode bhejiye.",
+    reattemptConfirm: (date, slot) => `Kya main ${date} (${slot}) ke liye reattempt confirm karoon? Confirm karne ke liye Haan bhejiye.`,
+    addressConfirm: (line1, landmark, city, pincode) =>
+      `Kya main address ${line1}, ${landmark} ke paas, ${city} - ${pincode} update karoon? Confirm karne ke liye Haan bhejiye.`,
+    prepaidConfirm: (paymentLink) =>
+      paymentLink
+        ? `Kya main is order ko prepaid mein badaloon? Aapka payment link: ${paymentLink}. Confirm karne ke liye Haan bhejiye.`
+        : "Kya main is order ko prepaid mein badaloon? Confirm karne ke liye Haan bhejiye.",
+    rtoConfirm: (reason) =>
+      reason === "not_ordered"
+        ? "Samajh gaya, aapne ye order nahi kiya. Kya main shipment wapas bhejne ki pushti karoon? Confirm karne ke liye Haan bhejiye."
+        : "Samajh gaya, aapko ye order nahi chahiye. Kya main shipment wapas bhejne ki pushti karoon? Confirm karne ke liye Haan bhejiye.",
+    confirmed: (summary) => `Confirm ho gaya: ${summary} Aapko abhi aur kuch karne ki zaroorat nahi hai.`,
+    humanTakeover: "Aapka message mil gaya. Hamari team is dekhegi aur aapse aage baat karegi.",
+  },
+  hi: {
+    optOut: "समझ गया। आपको इस डिलीवरी के बारे में और कोई संदेश नहीं भेजा जाएगा।",
+    abuseClose: "खेद है कि आपको परेशानी हुई। मैं यह बातचीत यहीं बंद कर रहा हूँ। सहायता के लिए आप हमारी सपोर्ट टीम से संपर्क कर सकते हैं।",
+    offTopicRedirect: "मैं यहाँ केवल आपकी डिलीवरी में मदद कर सकता हूँ। कृपया डिलीवरी के लिए कोई समय बताएं।",
+    noPromise: (context) =>
+      context === "cod"
+        ? "मैं रिफंड, छूट या मुआवज़े का वादा नहीं कर सकता। आप री-अटेम्प्ट चुन सकते हैं या प्रीपेड में बदल सकते हैं।"
+        : "मैं रिफंड, छूट या मुआवज़े का वादा नहीं कर सकता। आप री-अटेम्प्ट चुन सकते हैं या ऑर्डर वापस भेज सकते हैं।",
+    fallback: "आपका संदेश मिल गया। डिलीवरी के लिए कौन-सा दिन (आज से अगले 3 दिन, रविवार नहीं) और स्लॉट (morning/afternoon/evening) सही रहेगा?",
+    askReattempt: "कृपया एक दिन (आज से अगले 3 दिन, रविवार नहीं) और स्लॉट (morning/afternoon/evening) बताएं।",
+    askAddress: "कृपया पूरा पता भेजें: घर/फ़्लैट नंबर, लैंडमार्क, शहर और 6-अंकों का पिनकोड।",
+    askPincode: "यह पिनकोड सही नहीं लग रहा। कृपया मान्य 6-अंकों का सेवा योग्य पिनकोड भेजें।",
+    reattemptConfirm: (date, slot) => `क्या मैं ${date} (${slot}) के लिए री-अटेम्प्ट की पुष्टि करूँ? पुष्टि के लिए हाँ लिखें।`,
+    addressConfirm: (line1, landmark, city, pincode) =>
+      `क्या मैं पता ${line1}, ${landmark} के पास, ${city} - ${pincode} अपडेट करूँ? पुष्टि के लिए हाँ लिखें।`,
+    prepaidConfirm: (paymentLink) =>
+      paymentLink
+        ? `क्या मैं यह ऑर्डर प्रीपेड में बदलूँ? आपका भुगतान लिंक: ${paymentLink}। पुष्टि के लिए हाँ लिखें।`
+        : "क्या मैं यह ऑर्डर प्रीपेड में बदलूँ? पुष्टि के लिए हाँ लिखें।",
+    rtoConfirm: (reason) =>
+      reason === "not_ordered"
+        ? "समझ गया, आपने यह ऑर्डर नहीं किया। क्या मैं शिपमेंट वापस भेजने की पुष्टि करूँ? पुष्टि के लिए हाँ लिखें।"
+        : "समझ गया, आपको यह ऑर्डर नहीं चाहिए। क्या मैं शिपमेंट वापस भेजने की पुष्टि करूँ? पुष्टि के लिए हाँ लिखें।",
+    confirmed: (summary) => `पुष्टि हो गई: ${summary} अभी आपको और कुछ करने की आवश्यकता नहीं है।`,
+    humanTakeover: "आपका संदेश मिल गया। हमारी टीम इसे देखकर आपसे संपर्क करेगी।",
+  },
+  ta: {
+    optOut: "புரிந்தது. இந்த டெலிவரி பற்றி உங்களுக்கு மேலும் எந்தச் செய்தியும் அனுப்பப்படாது.",
+    abuseClose: "உங்களுக்கு ஏற்பட்ட சிரமத்திற்கு வருந்துகிறேன். இந்த உரையாடலை இங்கே முடிக்கிறேன். உதவி தேவையில் எங்கள் ஆதரவுக் குழுவைத் தொடர்பு கொள்ளலாம்.",
+    offTopicRedirect: "இங்கே நான் உங்கள் டெலிவரி பற்றி மட்டுமே உதவ முடியும். டெலிவரிக்கு ஏற்ற நேரத்தைச் சொல்லுங்கள்.",
+    noPromise: (context) =>
+      context === "cod"
+        ? "பணம் திருப்பி, தள்ளுபடி அல்லது இழப்பீடு வழங்குவதாக உறுதியளிக்க முடியாது. மீண்டும் டெலிவரி அல்லது prepaid மாற்றத்தைத் தேர்வு செய்யலாம்."
+        : "பணம் திருப்பி, தள்ளுபடி அல்லது இழப்பீடு வழங்குவதாக உறுதியளிக்க முடியாது. மீண்டும் டெலிவரி அல்லது பொருளைத் திருப்பி அனுப்பலாம்.",
+    fallback: "உங்கள் செய்தி கிடைத்தது. டெலிவரிக்கு எந்த நாள் (இன்று முதல் அடுத்த 3 நாட்கள், ஞாயிறு அல்ல) மற்றும் நேரம் (morning/afternoon/evening) சரியாக இருக்கும்?",
+    askReattempt: "ஒரு நாள் (இன்று முதல் அடுத்த 3 நாட்கள், ஞாயிறு அல்ல) மற்றும் நேரம் (morning/afternoon/evening) சொல்லுங்கள்.",
+    askAddress: "முழு முகவரியை அனுப்புங்கள்: வீடு/பிளாட் எண், அடையாள இடம், நகரம் மற்றும் 6 இலக்க பின்கோடு.",
+    askPincode: "இந்தப் பின்கோடு சரியாகத் தெரியவில்லை. சரியான 6 இலக்க சேவை கிடைக்கும் பின்கோடை அனுப்புங்கள்.",
+    reattemptConfirm: (date, slot) => `${date} (${slot}) அன்று மீண்டும் டெலிவரி செய்யலாமா? உறுதிப்படுத்த \"ஆம்\" என்று பதிலளியுங்கள்.`,
+    addressConfirm: (line1, landmark, city, pincode) =>
+      `முகவரியை ${line1}, ${landmark} அருகில், ${city} - ${pincode} என மாற்றலாமா? உறுதிப்படுத்த \"ஆம்\" என்று பதிலளியுங்கள்.`,
+    prepaidConfirm: (paymentLink) =>
+      paymentLink
+        ? `இந்த ஆர்டரை prepaid-க்கு மாற்றலாமா? உங்கள் கட்டண இணைப்பு: ${paymentLink}. உறுதிப்படுத்த \"ஆம்\" என்று பதிலளியுங்கள்.`
+        : "இந்த ஆர்டரை prepaid-க்கு மாற்றலாமா? உறுதிப்படுத்த \"ஆம்\" என்று பதிலளியுங்கள்.",
+    rtoConfirm: (reason) =>
+      reason === "not_ordered"
+        ? "நீங்கள் இந்த ஆர்டரைச் செய்யவில்லை எனப் புரிந்தது. பொருளைத் திருப்பி அனுப்புவதை உறுதிப்படுத்தலாமா? உறுதிப்படுத்த \"ஆம்\" என்று பதிலளியுங்கள்."
+        : "இந்தப் பொருள் தேவையில்லை எனப் புரிந்தது. பொருளைத் திருப்பி அனுப்புவதை உறுதிப்படுத்தலாமா? உறுதிப்படுத்த \"ஆம்\" என்று பதிலளியுங்கள்.",
+    confirmed: (summary) => `உறுதிப்படுத்தப்பட்டது: ${summary} இப்போது உங்களுக்கு வேறு எதுவும் செய்யத் தேவையில்லை.`,
+    humanTakeover: "உங்கள் செய்தி கிடைத்தது. எங்கள் குழு இதைப் பார்த்து உங்களைத் தொடர்பு கொள்ளும்.",
+  },
+};
+
+export function resolveReplyLanguage(
+  conversationLanguage: SupportedLanguage,
+  customerText: string,
+  llmDetected?: SupportedLanguage | null,
+): SupportedLanguage {
+  if (/[\u0B80-\u0BFF]/.test(customerText)) return "ta";
+  if (/[\u0900-\u097F]/.test(customerText)) return "hi";
+  if (llmDetected) return llmDetected;
+  return conversationLanguage;
+}
