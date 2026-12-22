@@ -4,14 +4,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadEnv } from "../src/env.js";
 import { createAgentDeps } from "../src/agent/factory.js";
+import { scoreConversation, type PredictedAction } from "../src/agent/scorer.js";
 import {
   initialAgentState,
   runAgentTurn,
-  type AgentOutcomeAction,
+  type AgentState,
   type AgentTurnResult,
 } from "../src/agent/stateMachine.js";
 import { normalizeLanguage } from "../src/conversations/opening.js";
-import { addUsage, emptyUsage, type TokenUsage } from "../src/llm/types.js";
+import { maskForPrompt, type KnownPii } from "../src/lib/piiPrompt.js";
+import { addUsage, emptyUsage } from "../src/llm/types.js";
 import type { PincodeChecker } from "../src/agent/validators.js";
 
 type Sample = {
@@ -33,13 +35,28 @@ type Sample = {
   };
 };
 
-type Args = { limit?: number; delayMs: number };
+type Args = {
+  limit?: number;
+  offset: number;
+  delayMs: number;
+  id?: string;
+  verbose: boolean;
+  quiet: boolean;
+};
 
 function parseArgs(argv: string[]): Args {
-  const args: Args = { delayMs: 0 };
+  const args: Args = { offset: 0, delayMs: 0, verbose: false, quiet: true };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    if (flag === "--limit") {
+    if (flag === "--id") {
+      const id = argv[++i];
+      if (!id) throw new Error("--id requires a conversation id");
+      args.id = id;
+    } else if (flag === "--offset") {
+      const n = Number(argv[++i]);
+      if (!Number.isInteger(n) || n < 0) throw new Error("--offset must be a non-negative integer");
+      args.offset = n;
+    } else if (flag === "--limit") {
       const n = Number(argv[++i]);
       if (!Number.isInteger(n) || n <= 0) throw new Error("--limit must be a positive integer");
       args.limit = n;
@@ -47,8 +64,17 @@ function parseArgs(argv: string[]): Args {
       const n = Number(argv[++i]);
       if (!Number.isInteger(n) || n < 0) throw new Error("--delay-ms must be a non-negative integer");
       args.delayMs = n;
+    } else if (flag === "--verbose") {
+      args.verbose = true;
+      args.quiet = false;
+    } else if (flag === "--quiet") {
+      args.quiet = true;
+      args.verbose = false;
     } else if (flag === "--help" || flag === "-h") {
-      console.log("Usage: npx tsx scripts/replay-samples.ts [--limit N] [--delay-ms N]");
+      console.log(
+        "Usage: npx tsx scripts/replay-samples.ts " +
+          "[--id CONV001] [--verbose | --quiet] [--offset N] [--limit N] [--delay-ms N]",
+      );
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${flag}`);
@@ -63,16 +89,8 @@ const localPincodeChecker: PincodeChecker = async (pincode) => {
   return { valid, serviceable: valid && pincode !== "999999" };
 };
 
-function finalAction(results: AgentTurnResult[]): AgentOutcomeAction {
-  for (let i = results.length - 1; i >= 0; i--) {
-    if (results[i].outcome.action !== "none") return results[i].outcome.action;
-  }
-  return "none";
-}
-
-function expectedToOutcome(goldAction: string): AgentOutcomeAction | "no_reply" {
-  if (goldAction === "no_reply") return "no_reply";
-  return goldAction as AgentOutcomeAction;
+function expectedToOutcome(goldAction: string): PredictedAction {
+  return goldAction === "no_reply" ? "no_reply" : (goldAction as PredictedAction);
 }
 
 function printBreakdown(title: string, rows: Array<{ key: string; ok: boolean }>): void {
@@ -90,6 +108,56 @@ function printBreakdown(title: string, rows: Array<{ key: string; ok: boolean }>
   }
 }
 
+// Replay verbose output is PII-masked too, including state.collected and replies.
+function piiForDisplay(sample: Sample, state: AgentState): KnownPii {
+  return {
+    city: state.collected.city ?? sample.city,
+    addressLine1: state.collected.line1,
+    landmark: state.collected.landmark,
+    pincode: state.collected.pincode,
+  };
+}
+
+function maskDisplay(text: string, sample: Sample, ...states: AgentState[]): string {
+  let out = text;
+  for (const state of states) out = maskForPrompt(out, piiForDisplay(sample, state)).text;
+  return out;
+}
+
+function displayState(state: AgentState, sample: Sample): string {
+  return JSON.stringify({
+    phase: state.phase,
+    pendingAction: state.pendingAction,
+    askedFor: state.askedFor,
+    redirectCount: state.redirectCount,
+    handedOver: state.handedOver,
+    collected: Object.fromEntries(
+      Object.entries(state.collected).map(([key, value]) => [
+        key,
+        typeof value === "string" ? maskDisplay(value, sample, state) : value,
+      ]),
+    ),
+  });
+}
+
+function printTurnDiagnostics(
+  turnIndex: number,
+  sample: Sample,
+  stateBefore: AgentState,
+  res: AgentTurnResult,
+): void {
+  console.log(`    turn ${turnIndex}`);
+  console.log(`      customer (masked): ${res.diagnostics.maskedText}`);
+  console.log(`      extracted (masked): ${JSON.stringify(res.diagnostics.extracted)}`);
+  console.log(`      state before: ${displayState(stateBefore, sample)}`);
+  console.log(`      state after:  ${displayState(res.state, sample)}`);
+  console.log(
+    `      validator:    ${res.diagnostics.validation ? JSON.stringify(res.diagnostics.validation) : "none"}`,
+  );
+  console.log(`      reply (masked): ${maskDisplay(res.replyText, sample, stateBefore, res.state)}`);
+  console.log(`      outcome:      ${res.outcome.action}/${res.outcome.status} model=${res.modelUsed ?? "none"}`);
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const env = loadEnv(process.env);
@@ -102,11 +170,15 @@ async function main(): Promise<void> {
   const lines = (await fs.readFile(path.join(root, "docs/source/sample_conversations.jsonl"), "utf8"))
     .trim()
     .split(/\r?\n/);
-  const samples = lines.map((l) => JSON.parse(l) as Sample).slice(0, args.limit);
+  const all = lines.map((l) => JSON.parse(l) as Sample);
+  const filtered = args.id ? all.filter((s) => s.conversation_id === args.id) : all.slice(args.offset);
+  const samples = args.limit != null ? filtered.slice(0, args.limit) : filtered;
 
   const agentDeps = createAgentDeps(env, {
-    // Model name and usage only; no prompts, replies or keys in logs.
-    info: (obj, msg) => console.log(`[llm] ${msg} ${JSON.stringify(obj)}`),
+    // Model name and usage only; no prompts, replies or keys in logs. Quiet by default.
+    info: (obj, msg) => {
+      if (args.verbose) console.log(`[llm] ${msg} ${JSON.stringify(obj)}`);
+    },
   });
 
   let totalUsage = emptyUsage();
@@ -123,29 +195,34 @@ async function main(): Promise<void> {
   };
   let correct = 0;
 
-  console.log(`Replaying ${samples.length} sample conversations (delay ${args.delayMs}ms)`);
+  console.log(`Replaying ${samples.length} sample conversations (delay ${args.delayMs}ms, ${args.verbose ? "verbose" : "quiet"})`);
   console.log("Primary/Fallback models come from LLM_MODEL / LLM_FALLBACK_MODEL.");
 
   for (const sample of samples) {
     const language = normalizeLanguage(sample.language);
-    let state = initialAgentState(sample.reason_code, language);
+    // City (and any other NDR address fields on file) default from the shipment's NDR record.
+    let state = initialAgentState(sample.reason_code, language, { city: sample.city });
     const results: AgentTurnResult[] = [];
 
-    for (const text of sample.customer_turns) {
+    if (args.verbose) console.log(`\n${sample.conversation_id} (${sample.language}, ${sample.reason_code})`);
+    for (const [index, text] of sample.customer_turns.entries()) {
+      const stateBefore = state;
       const res = await runAgentTurn(agentDeps, {
         state,
         customerText: text,
         pincodeChecker: localPincodeChecker,
+        knownPii: { city: sample.city },
       });
       state = res.state;
       results.push(res);
       totalUsage = addUsage(totalUsage, res.usage);
       if (res.fallbackUsed) fallbackTurns++;
       if (res.state.handedOver) takenOverTurns++;
+      if (args.verbose) printTurnDiagnostics(index + 1, sample, stateBefore, res);
     }
 
     const expected = expectedToOutcome(sample.gold.action);
-    const predicted = finalAction(results);
+    const predicted = scoreConversation(results);
     const ok = predicted === expected;
     if (ok) correct++;
     byLanguage.push({ key: sample.language, ok });

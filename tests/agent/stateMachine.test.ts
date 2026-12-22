@@ -286,4 +286,174 @@ describe("code-owned conversation state machine", () => {
     expect(res.replyText).toMatch(/[\u0B80-\u0BFF]/);
     expect(res.modelUsed).toBeNull();
   });
+
+  it("defaults city and existing address from the NDR record and confirms a corrected address in 2 turns", async () => {
+    const { deps, provider } = setup([
+      llmJson({
+        detected_language: "en",
+        intent: "address_update",
+        extracted: {
+          address_line1: "[ADDRESS_LINE1_1]",
+          landmark: "[LANDMARK_1]",
+          city: null,
+          pincode: "[PINCODE_1]",
+        },
+      }),
+    ]);
+    const ndrState = initialAgentState("ADDRESS_ISSUE", "en", {
+      line1: "12, Old Street",
+      landmark: "Old Temple",
+      city: "Bengaluru",
+      pincode: "560001",
+    });
+    expect(ndrState.collected).toMatchObject({ city: "Bengaluru", pincode: "560001" });
+
+    const first = await runAgentTurn(deps, turnInput({
+      state: ndrState,
+      customerText: "The address is wrong. It is Flat 302, Shanti Apartments, Sector 21, near SBI ATM, pincode 560038",
+    }));
+    expect(first.diagnostics.validation).toMatchObject({ stage: "address", ok: true });
+    expect(first.state.phase).toBe("awaiting_confirmation");
+    expect(first.state.pendingAction).toBe("address_update");
+    expect(first.replyText).toContain("Bengaluru"); // city defaulted from NDR, never asked
+    expect(first.replyText).toContain("560038"); // customer pincode overrides NDR default
+
+    const second = await runAgentTurn(deps, turnInput({ state: first.state, customerText: "Yes, correct" }));
+    expect(provider.requests.length).toBe(1); // confirmation handled in code
+    expect(second.outcome.action).toBe("address_update");
+    expect(second.outcome.status).toBe("ready_to_write");
+    expect(second.outcome.payload).toMatchObject({
+      line1: "Flat 302, Shanti Apartments, Sector 21",
+      landmark: "SBI ATM",
+      city: "Bengaluru",
+      pincode: "560038",
+    });
+  });
+
+  it("handles a Hinglish address flow with the NDR city default without a second LLM turn", async () => {
+    const { deps, provider } = setup([
+      llmJson({
+        detected_language: "hinglish",
+        intent: "address_update",
+        extracted: {
+          address_line1: "[ADDRESS_LINE1_1]",
+          landmark: "[LANDMARK_1]",
+          city: null,
+          pincode: "[PINCODE_1]",
+        },
+      }),
+    ]);
+    const first = await runAgentTurn(deps, turnInput({
+      state: initialAgentState("ADDRESS_ISSUE", "hinglish", { city: "Lucknow" }),
+      customerText: "Address galat hai. Flat 302, Shanti Apartments, Sector 21, Reliance Fresh ke paas, pincode 226010",
+    }));
+    expect(first.state.phase).toBe("awaiting_confirmation");
+    expect(first.replyText).toContain("Lucknow");
+    expect(first.replyText).not.toMatch(/[\u0900-\u097F\u0B80-\u0BFF]/);
+
+    const second = await runAgentTurn(deps, turnInput({ state: first.state, customerText: "Haan sahi hai" }));
+    expect(provider.requests.length).toBe(1);
+    expect(second.outcome.action).toBe("address_update");
+    expect(second.outcome.status).toBe("ready_to_write");
+    expect(second.outcome.payload).toMatchObject({ city: "Lucknow", pincode: "226010" });
+  });
+
+  it("asks only for the genuinely missing field once, then hands over instead of repeating", async () => {
+    const { deps } = setup([
+      llmJson({
+        intent: "address_update",
+        extracted: { address_line1: "[ADDRESS_LINE1_1]", landmark: null, city: null, pincode: "[PINCODE_1]" },
+      }),
+      llmJson({
+        intent: "address_update",
+        extracted: { address_line1: "[ADDRESS_LINE1_1]", landmark: null, city: null, pincode: "[PINCODE_1]" },
+      }),
+    ]);
+    const first = await runAgentTurn(deps, turnInput({
+      state: initialAgentState("ADDRESS_ISSUE", "en", { city: "Bengaluru" }),
+      customerText: "Flat 302, Shanti Apartments, Sector 21, pincode 560038",
+    }));
+    expect(first.diagnostics.validation).toMatchObject({
+      stage: "address",
+      ok: false,
+      missingField: "landmark",
+      reason: "landmark is required",
+    });
+    expect(first.replyText).toBe("Please share a nearby landmark.");
+    expect(first.state.askedFor).toBe("landmark");
+    expect(first.state.phase).toBe("collecting");
+
+    const second = await runAgentTurn(deps, turnInput({
+      state: first.state,
+      customerText: "Flat 302, Shanti Apartments, Sector 21, somewhere nearby, pincode 560038",
+    }));
+    expect(second.outcome.action).toBe("hand_over");
+    expect(second.outcome.needsHumanTakeover).toBe(true);
+    expect(second.state.handedOver).toBe(true);
+    expect(second.replyText).not.toContain("landmark");
+  });
+
+  it("exposes PII-masked diagnostics and validator rejection reasons", async () => {
+    const text =
+      "Hi, my name is Kavya Sharma. Call 9167021521 or kavya@example.com. " +
+      "Address is Flat 302, Shanti Apartments, Sector 21, near SBI ATM, Bengaluru, pincode 999999";
+    const { deps } = setup([
+      llmJson({
+        intent: "address_update",
+        extracted: {
+          address_line1: "[ADDRESS_LINE1_1]",
+          landmark: "[LANDMARK_1]",
+          city: "Bengaluru",
+          pincode: "[PINCODE_1]",
+        },
+      }),
+    ]);
+    const res = await runAgentTurn(deps, turnInput({
+      state: initialAgentState("ADDRESS_ISSUE", "en"),
+      customerText: text,
+      knownPii: { name: "Kavya Sharma", phone: "9167021521" },
+    }));
+
+    const diagJson = JSON.stringify(res.diagnostics);
+    for (const pii of ["Kavya Sharma", "9167021521", "kavya@example.com", "Flat 302", "SBI ATM", "999999"]) {
+      expect(diagJson).not.toContain(pii);
+    }
+    expect(res.diagnostics.maskedText).toContain("[ADDRESS_LINE1_1]");
+    expect(res.diagnostics.extracted.pincode).toBe("[PINCODE_1]");
+    expect(res.diagnostics.validation).toMatchObject({
+      stage: "address",
+      ok: false,
+      missingField: "pincode",
+      reason: "pincode is not serviceable",
+    });
+  });
+
+  it("hands over after the single allowed pincode correction ask fails again", async () => {
+    const { deps } = setup([
+      llmJson({
+        intent: "address_update",
+        extracted: { address_line1: "Flat 302, Shanti Apartments", landmark: "SBI ATM", city: "Delhi", pincode: "41102" },
+      }),
+    ]);
+    const first = await runAgentTurn(deps, turnInput({
+      state: initialAgentState("ADDRESS_ISSUE", "en", { city: "Delhi" }),
+      customerText: "Flat 302, Shanti Apartments, near SBI ATM, pincode 41102",
+    }));
+    expect(first.diagnostics.validation).toMatchObject({
+      stage: "address",
+      ok: false,
+      missingField: "pincode",
+      reason: "pincode must be 6 digits",
+    });
+    expect(first.state.askedFor).toBe("pincode");
+    expect(first.replyText).toContain("pincode");
+
+    const second = await runAgentTurn(deps, turnInput({
+      state: first.state,
+      customerText: "Sorry, 999999",
+    }));
+    expect(second.diagnostics.validation).toMatchObject({ stage: "address", ok: false, reason: "pincode is not serviceable" });
+    expect(second.outcome.action).toBe("hand_over");
+    expect(second.state.handedOver).toBe(true);
+  });
 });

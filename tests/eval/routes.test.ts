@@ -233,6 +233,139 @@ describe("eval endpoints", () => {
     expect(fake.calls.some((c) => c.method === "POST")).toBe(false);
   });
 
+  it("seeds NDR city/address defaults and confirms an address update without asking for city", async () => {
+    const provider = new FakeLlmProvider([
+      llmJson({
+        detected_language: "en",
+        intent: "address_update",
+        extracted: {
+          address_line1: "[ADDRESS_LINE1_1]",
+          landmark: "[LANDMARK_1]",
+          city: null,
+          pincode: "[PINCODE_1]",
+        },
+      }),
+    ]);
+    const agentDeps: AgentDeps = {
+      llm: new AgentLlmClient({ provider, primaryModel: "model-primary", backoffMs: 0, sleep: async () => {} }),
+    };
+    const { app, fake, repo } = await setup(true, agentDeps);
+    fake.validApiKey = "ndr_default_key";
+    fake.seedNdr({
+      ndr_id: "NDR4",
+      awb: "A4",
+      brand: "Bewakoof",
+      reason_code: "ADDRESS_ISSUE",
+      customer: { name: "Kavya", preferred_language: "en" },
+      address: { line1: "12, Old Street", landmark: "Old Temple", city: "Bengaluru", pincode: "560001" },
+    });
+    const start = await app.inject({
+      method: "POST",
+      url: "/api/eval/conversations",
+      payload: { awb: "A4", tms_api_key: "ndr_default_key" },
+    });
+    const { conversation_id } = start.json();
+    const seeded = await repo.getAgentState(conversation_id);
+    expect(seeded?.collected).toMatchObject({
+      line1: "12, Old Street",
+      landmark: "Old Temple",
+      city: "Bengaluru",
+      pincode: "560001",
+    });
+
+    const first = await app.inject({
+      method: "POST",
+      url: `/api/eval/conversations/${conversation_id}/messages`,
+      payload: {
+        text: "The address is wrong. It is Flat 302, Shanti Apartments, Sector 21, near SBI ATM, pincode 560038",
+      },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json().messages[0].text).toContain("Bengaluru");
+    expect(first.json().messages[0].text).toContain("560038");
+    const afterFirst = await repo.getAgentState(conversation_id);
+    expect(afterFirst?.state).toBe("awaiting_confirmation");
+    expect(afterFirst?.pendingAction).toBe("address_update");
+    expect(afterFirst?.askedFor).toBeNull();
+
+    const second = await app.inject({
+      method: "POST",
+      url: `/api/eval/conversations/${conversation_id}/messages`,
+      payload: { text: "Yes, correct" },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().messages[0].text).toMatch(/Confirmed/);
+    const afterSecond = await repo.getAgentState(conversation_id);
+    expect(afterSecond?.state).toBe("ready_to_write");
+    expect(afterSecond?.outcomeAction).toBe("address_update");
+    expect(fake.calls.some((c) => c.method === "GET" && c.url === "/v1/pincodes/560038")).toBe(true);
+    expect(fake.calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("persists askedFor so a genuinely missing field is asked only once", async () => {
+    const provider = new FakeLlmProvider([
+      llmJson({
+        detected_language: "en",
+        intent: "address_update",
+        extracted: {
+          address_line1: "[ADDRESS_LINE1_1]",
+          landmark: null,
+          city: null,
+          pincode: "[PINCODE_1]",
+        },
+      }),
+      llmJson({
+        detected_language: "en",
+        intent: "address_update",
+        extracted: {
+          address_line1: "[ADDRESS_LINE1_1]",
+          landmark: null,
+          city: null,
+          pincode: "[PINCODE_1]",
+        },
+      }),
+    ]);
+    const agentDeps: AgentDeps = {
+      llm: new AgentLlmClient({ provider, primaryModel: "model-primary", backoffMs: 0, sleep: async () => {} }),
+    };
+    const { app, fake, repo } = await setup(true, agentDeps);
+    fake.validApiKey = "ask_once_key";
+    fake.seedNdr({
+      ndr_id: "NDR5",
+      awb: "A5",
+      brand: "Plum",
+      reason_code: "ADDRESS_ISSUE",
+      customer: { name: "Kavya", preferred_language: "en" },
+      address: { city: "Bengaluru" },
+    });
+    const start = await app.inject({
+      method: "POST",
+      url: "/api/eval/conversations",
+      payload: { awb: "A5", tms_api_key: "ask_once_key" },
+    });
+    const { conversation_id } = start.json();
+
+    const first = await app.inject({
+      method: "POST",
+      url: `/api/eval/conversations/${conversation_id}/messages`,
+      payload: { text: "Flat 302, Shanti Apartments, Sector 21, pincode 560038" },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json().messages[0].text).toBe("Please share a nearby landmark.");
+    expect((await repo.getAgentState(conversation_id))?.askedFor).toBe("landmark");
+
+    const second = await app.inject({
+      method: "POST",
+      url: `/api/eval/conversations/${conversation_id}/messages`,
+      payload: { text: "Flat 302, Shanti Apartments, Sector 21, somewhere nearby, pincode 560038" },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().messages[0].text).toMatch(/team will review/i);
+    const afterSecond = await repo.getAgentState(conversation_id);
+    expect(afterSecond?.handedOver).toBe(true);
+    expect(afterSecond?.outcomeAction).toBe("hand_over");
+  });
+
   it("returns clear JSON errors for bad body, unknown conversation, TMS 401/404, TMS down", async () => {
     const { app, fake } = await setup();
     fake.validApiKey = "good-key";

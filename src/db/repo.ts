@@ -21,6 +21,13 @@ export type MessageRecord = {
   createdAt: string;
 };
 
+export type ExistingAddress = {
+  line1?: string | null;
+  landmark?: string | null;
+  city?: string | null;
+  pincode?: string | null;
+};
+
 export type CreateConversationInput = {
   tenantKey: string;
   tmsKeyEncrypted: string; // ciphertext only; never plaintext
@@ -29,9 +36,22 @@ export type CreateConversationInput = {
   brand?: string | null;
   reasonCode: string;
   language?: string | null;
+  existingAddress?: ExistingAddress | null; // NDR record on file; seeded into agent state
   openingText: string;
   openingLanguage?: string | null;
 };
+
+export function seedCollectedFromAddress(
+  existingAddress?: ExistingAddress | null,
+): Record<string, string> {
+  const collected: Record<string, string> = {};
+  if (!existingAddress) return collected;
+  for (const key of ["line1", "landmark", "city", "pincode"] as const) {
+    const value = existingAddress[key]?.trim();
+    if (value) collected[key] = value;
+  }
+  return collected;
+}
 
 export type AppendMessageInput = {
   conversationId: string;
@@ -49,6 +69,7 @@ export type AgentStateRecord = {
   language?: string | null;
   collected: Record<string, unknown>;
   pendingAction: string | null;
+  askedFor?: string | null;
   redirectCount: number;
   optedOut: boolean;
   handedOver: boolean;

@@ -56,12 +56,15 @@ Reads `GET /v1/ndr?awb=...` from TMS using the request's `tms_api_key`, creates 
 Body: `{"text": "..."}`  
 Response: `{"messages": [{"text": "..."}]}`
 
-Runs one turn of the P3 conversation agent and returns a safe reply in the customer's language/script. Code (not the LLM) owns the state machine and validates dates/slots/pincodes before asking the customer to confirm; only after confirmation does the state become `ready_to_write`. No TMS writes yet (P4). Persists agent state, extracted fields, and per-turn model name/token usage.
+Runs one turn of the P3 conversation agent and returns a safe reply in the customer's language/script. Code (not the LLM) owns the state machine and validates dates/slots/pincodes before asking the customer to confirm; only after confirmation does the state become `ready_to_write`. City and existing address default from the shipment's NDR record on file, and the agent asks only for genuinely missing/invalid address fields, once each, then hands over rather than repeating a question. No TMS writes yet (P4). Persists agent state, extracted fields, `asked_for`, and per-turn model name/token usage.
 
 To replay the labelled sample set against the live LLM (run this yourself; it spends quota):
 ```powershell
 npx tsx scripts/replay-samples.ts --limit 20 --delay-ms 200
+npx tsx scripts/replay-samples.ts --id CONV001 --verbose
+npx tsx scripts/replay-samples.ts --offset 20 --limit 20 --delay-ms 200
 ```
+`--quiet` is the default (hides per-turn `[llm]` log lines); `--verbose` prints PII-masked customer text, extracted fields, state before/after, validator rejection, and masked reply for each turn. `--offset N` starts at sample index N. `gold=no_reply` is scored correct for zero agent turns or exactly one allowed reminder.
 
 Errors are JSON: bad body = 400, unknown conversation = 404, TMS 401/404 = matching 4xx, TMS down = 502. No keys or stack traces are returned.
 

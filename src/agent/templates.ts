@@ -1,5 +1,7 @@
 import type { SupportedLanguage } from "../conversations/opening.js";
 
+export type AddressField = "line1" | "landmark" | "city" | "pincode";
+
 export type TemplateSet = {
   optOut: string;
   abuseClose: string;
@@ -9,6 +11,7 @@ export type TemplateSet = {
   askReattempt: string;
   askAddress: string;
   askPincode: string;
+  askField: (field: AddressField) => string;
   reattemptConfirm: (date: string, slot: string) => string;
   addressConfirm: (line1: string, landmark: string, city: string, pincode: string) => string;
   prepaidConfirm: (paymentLink?: string | null) => string;
@@ -30,6 +33,14 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
     askReattempt: "Please share one preferred day (today to next 3 days, not Sunday) and slot (morning, afternoon, or evening).",
     askAddress: "Please share your full address with house/flat number, landmark, city, and 6-digit pincode.",
     askPincode: "That pincode doesn't look right. Please share a valid 6-digit serviceable pincode.",
+    askField: (field) =>
+      field === "pincode"
+        ? TEMPLATES.en.askPincode
+        : {
+            line1: "Please share your house/flat number and street address.",
+            landmark: "Please share a nearby landmark.",
+            city: "Please confirm your city.",
+          }[field],
     reattemptConfirm: (date, slot) => `Shall I confirm a delivery reattempt for ${date} (${slot})? Please reply Yes to confirm.`,
     addressConfirm: (line1, landmark, city, pincode) =>
       `Shall I update your delivery address to ${line1}, near ${landmark}, ${city} - ${pincode}? Please reply Yes to confirm.`,
@@ -56,6 +67,14 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
     askReattempt: "Kripya ek din (aaj se agle 3 din, Sunday nahi) aur slot (morning/afternoon/evening) batayein.",
     askAddress: "Kripya poora address bhejiye: house/flat number, landmark, city aur 6-digit pincode.",
     askPincode: "Ye pincode sahi nahi lag raha. Kripya valid 6-digit serviceable pincode bhejiye.",
+    askField: (field) =>
+      field === "pincode"
+        ? TEMPLATES.hinglish.askPincode
+        : {
+            line1: "Kripya apna house/flat number aur street address bhejiye.",
+            landmark: "Kripya koi paas ka landmark bhejiye.",
+            city: "Kripya apna city confirm kijiye.",
+          }[field],
     reattemptConfirm: (date, slot) => `Kya main ${date} (${slot}) ke liye reattempt confirm karoon? Confirm karne ke liye Haan bhejiye.`,
     addressConfirm: (line1, landmark, city, pincode) =>
       `Kya main address ${line1}, ${landmark} ke paas, ${city} - ${pincode} update karoon? Confirm karne ke liye Haan bhejiye.`,
@@ -82,6 +101,14 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
     askReattempt: "कृपया एक दिन (आज से अगले 3 दिन, रविवार नहीं) और स्लॉट (morning/afternoon/evening) बताएं।",
     askAddress: "कृपया पूरा पता भेजें: घर/फ़्लैट नंबर, लैंडमार्क, शहर और 6-अंकों का पिनकोड।",
     askPincode: "यह पिनकोड सही नहीं लग रहा। कृपया मान्य 6-अंकों का सेवा योग्य पिनकोड भेजें।",
+    askField: (field) =>
+      field === "pincode"
+        ? TEMPLATES.hi.askPincode
+        : {
+            line1: "कृपया अपना घर/फ़्लैट नंबर और गली का पता भेजें।",
+            landmark: "कृपया पास का कोई लैंडमार्क भेजें।",
+            city: "कृपया अपना शहर बताएं।",
+          }[field],
     reattemptConfirm: (date, slot) => `क्या मैं ${date} (${slot}) के लिए री-अटेम्प्ट की पुष्टि करूँ? पुष्टि के लिए हाँ लिखें।`,
     addressConfirm: (line1, landmark, city, pincode) =>
       `क्या मैं पता ${line1}, ${landmark} के पास, ${city} - ${pincode} अपडेट करूँ? पुष्टि के लिए हाँ लिखें।`,
@@ -108,6 +135,14 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
     askReattempt: "ஒரு நாள் (இன்று முதல் அடுத்த 3 நாட்கள், ஞாயிறு அல்ல) மற்றும் நேரம் (morning/afternoon/evening) சொல்லுங்கள்.",
     askAddress: "முழு முகவரியை அனுப்புங்கள்: வீடு/பிளாட் எண், அடையாள இடம், நகரம் மற்றும் 6 இலக்க பின்கோடு.",
     askPincode: "இந்தப் பின்கோடு சரியாகத் தெரியவில்லை. சரியான 6 இலக்க சேவை கிடைக்கும் பின்கோடை அனுப்புங்கள்.",
+    askField: (field) =>
+      field === "pincode"
+        ? TEMPLATES.ta.askPincode
+        : {
+            line1: "வீடு/பிளாட் எண் மற்றும் தெரு விவரத்தை அனுப்புங்கள்.",
+            landmark: "அருகில் உள்ள ஒரு அடையாள இடத்தை அனுப்புங்கள்.",
+            city: "உங்கள் நகரத்தை உறுதிப்படுத்துங்கள்.",
+          }[field],
     reattemptConfirm: (date, slot) => `${date} (${slot}) அன்று மீண்டும் டெலிவரி செய்யலாமா? உறுதிப்படுத்த \"ஆம்\" என்று பதிலளியுங்கள்.`,
     addressConfirm: (line1, landmark, city, pincode) =>
       `முகவரியை ${line1}, ${landmark} அருகில், ${city} - ${pincode} என மாற்றலாமா? உறுதிப்படுத்த \"ஆம்\" என்று பதிலளியுங்கள்.`,

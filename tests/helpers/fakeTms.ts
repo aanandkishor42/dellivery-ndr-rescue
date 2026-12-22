@@ -20,7 +20,7 @@ type NdrEvent = {
   reason_code: string;
   attempted_at?: string;
   customer?: { name?: string; phone?: string; preferred_language?: string | null };
-  address?: { line1?: string; city?: string; pincode?: string };
+  address?: { line1?: string; landmark?: string; city?: string; pincode?: string };
   status?: string;
 };
 

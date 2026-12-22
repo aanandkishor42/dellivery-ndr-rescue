@@ -16,8 +16,13 @@ import {
   detectRefusal,
   guardOutbound,
 } from "./guards.js";
-import { TEMPLATES, resolveReplyLanguage } from "./templates.js";
-import { validateAddressFields, validateReattemptFields, type PincodeChecker } from "./validators.js";
+import { TEMPLATES, resolveReplyLanguage, type AddressField } from "./templates.js";
+import {
+  validateAddressFields,
+  validateReattemptFields,
+  type AddressFields,
+  type PincodeChecker,
+} from "./validators.js";
 
 export type AgentOutcomeAction =
   | "reattempt"
@@ -29,6 +34,7 @@ export type AgentOutcomeAction =
   | "redirect"
   | "no_promise"
   | "hand_over"
+  | "reminder"
   | "none";
 
 export type AgentPhase =
@@ -57,9 +63,21 @@ export type AgentState = {
   phase: AgentPhase;
   collected: CollectedFields;
   pendingAction: AgentOutcomeAction | null;
+  askedFor: AddressField | null; // last genuinely missing address field asked once
   redirectCount: number;
   optedOut: boolean;
   handedOver: boolean;
+};
+
+export type AgentTurnDiagnostics = {
+  maskedText: string; // PII-masked customer text (same string sent to the LLM)
+  extracted: Record<string, string | boolean | null>; // PII-masked restored fields
+  validation: null | {
+    stage: "address" | "reattempt";
+    ok: boolean;
+    reason: string;
+    missingField?: AddressField;
+  };
 };
 
 export type StructuredOutcome = {
@@ -86,6 +104,7 @@ export type AgentTurnResult = {
   modelUsed: string | null;
   usage: TokenUsage;
   fallbackUsed: boolean;
+  diagnostics: AgentTurnDiagnostics;
 };
 
 export type AgentDeps = {
@@ -93,13 +112,27 @@ export type AgentDeps = {
   logger?: (entry: { model: string | null; usage: TokenUsage; fallbackUsed: boolean; handedOver: boolean }) => void;
 };
 
-export function initialAgentState(reasonCode: string, language: SupportedLanguage): AgentState {
+// Seeds the conversation with the shipment's NDR address on file so the agent only
+// asks for fields that are genuinely missing or being corrected.
+export function initialAgentState(
+  reasonCode: string,
+  language: SupportedLanguage,
+  existingAddress?: AddressFields | null,
+): AgentState {
+  const collected: CollectedFields = {};
+  if (existingAddress) {
+    for (const key of ["line1", "landmark", "city", "pincode"] as const) {
+      const value = existingAddress[key]?.trim();
+      if (value) collected[key] = value;
+    }
+  }
   return {
     reasonCode,
     language,
     phase: "opened",
-    collected: {},
+    collected,
     pendingAction: null,
+    askedFor: null,
     redirectCount: 0,
     optedOut: false,
     handedOver: false,
@@ -147,7 +180,27 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
   let usage = emptyUsage();
   let modelUsed: string | null = null;
   let fallbackUsed = false;
-  let next: AgentState = { ...state, collected: { ...state.collected }, phase: state.phase === "opened" ? "collecting" : state.phase };
+  let next: AgentState = {
+    ...state,
+    collected: { ...state.collected },
+    askedFor: state.askedFor ?? null,
+    phase: state.phase === "opened" ? "collecting" : state.phase,
+  };
+
+  // NDR-seeded address values are known PII too; mask them before the prompt and in diagnostics.
+  const effectiveKnown: KnownPii = {
+    ...knownPii,
+    addressLine1: knownPii?.addressLine1 ?? state.collected.line1,
+    landmark: knownPii?.landmark ?? state.collected.landmark,
+    city: knownPii?.city ?? state.collected.city,
+    pincode: knownPii?.pincode ?? state.collected.pincode,
+  };
+  const masked = maskForPrompt(customerText, effectiveKnown);
+  const diagnostics: AgentTurnDiagnostics = {
+    maskedText: masked.text,
+    extracted: {},
+    validation: null,
+  };
 
   const finish = (
     replyText: string,
@@ -158,7 +211,15 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
     const guarded = guardOutbound(replyText, language, state.reasonCode === "CUSTOMER_REFUSED" ? "refused" : "cod");
     const finalOutcome = outcome(act, status, extra);
     deps.logger?.({ model: modelUsed, usage, fallbackUsed, handedOver: next.handedOver });
-    return { replyText: guarded.text, state: next, outcome: finalOutcome, modelUsed, usage, fallbackUsed };
+    return {
+      replyText: guarded.text,
+      state: next,
+      outcome: finalOutcome,
+      modelUsed,
+      usage,
+      fallbackUsed,
+      diagnostics,
+    };
   };
 
   // Terminal opt-out / abuse states never call the LLM and never trigger RTO.
@@ -190,15 +251,22 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
     return finish(TEMPLATES[language].offTopicRedirect, "redirect", "collecting");
   }
 
+  const handOver = (handoverLanguage: SupportedLanguage): AgentTurnResult => {
+    next.handedOver = true;
+    next.phase = "handed_over";
+    return finish(TEMPLATES[handoverLanguage].humanTakeover, "hand_over", "closed", {
+      needsHumanTakeover: true,
+    });
+  };
+
   // Confirmation of a previously validated action -> ready_to_write (P4 executes writes).
-  if (
-    (state.phase === "awaiting_confirmation" || state.pendingAction === "address_update") &&
-    state.pendingAction &&
-    state.pendingAction !== "none"
-  ) {
+  // Only a validated awaiting_confirmation phase may confirm; a rejected pincode stays in
+  // collecting so "Yes, correct" cannot silently skip validation.
+  if (state.phase === "awaiting_confirmation" && state.pendingAction && state.pendingAction !== "none") {
     const action = state.pendingAction;
-    if (state.phase === "awaiting_confirmation" && detectConfirmation(customerText)) {
+    if (detectConfirmation(customerText)) {
       next.phase = "ready_to_write";
+      next.askedFor = null;
       const payload: Record<string, unknown> = { ...next.collected };
       if (action === "rto") payload.rto_reason = next.collected.rto_reason ?? "customer_refused";
       return finish(
@@ -208,34 +276,43 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
         { rto_reason: action === "rto" ? next.collected.rto_reason ?? "customer_refused" : undefined, payload },
       );
     }
-    // Correction (e.g. "Sorry, 411021 hai"): replace pincode and re-validate.
-    if (detectCorrection(customerText) && action === "address_update") {
-      const pinMatch = customerText.match(/\b(\d{5,6})\b/);
-      if (pinMatch) {
-        const candidate = { ...next.collected, pincode: pinMatch[1] };
-        const valid = await validateAddressFields(candidate, pincodeChecker);
-        if (valid.ok) {
-          next.collected = { ...next.collected, ...valid.value };
-          next.phase = "awaiting_confirmation";
-          return finish(
-            TEMPLATES[language].addressConfirm(
-              valid.value.line1,
-              valid.value.landmark,
-              valid.value.city,
-              valid.value.pincode,
-            ),
-            "none",
-            "awaiting_confirmation",
-          );
-        }
-        return finish(TEMPLATES[language].askPincode, "none", "collecting");
+  }
+
+  // Correction (e.g. "Sorry, 411021 hai"): replace pincode and re-validate in code.
+  if (state.pendingAction === "address_update" && detectCorrection(customerText)) {
+    const pinMatch = customerText.match(/\b(\d{5,6})\b/);
+    if (pinMatch) {
+      const candidate = { ...next.collected, pincode: pinMatch[1] };
+      const valid = await validateAddressFields(candidate, pincodeChecker);
+      diagnostics.validation = {
+        stage: "address",
+        ok: valid.ok,
+        reason: valid.ok ? "validated" : valid.reason,
+        missingField: valid.ok ? undefined : valid.missingField,
+      };
+      if (valid.ok) {
+        next.collected = { ...next.collected, ...valid.value };
+        next.askedFor = null;
+        next.phase = "awaiting_confirmation";
+        return finish(
+          TEMPLATES[language].addressConfirm(
+            valid.value.line1,
+            valid.value.landmark,
+            valid.value.city,
+            valid.value.pincode,
+          ),
+          "none",
+          "awaiting_confirmation",
+        );
       }
+      if (state.askedFor === "pincode") return handOver(language);
+      next.askedFor = "pincode";
+      return finish(TEMPLATES[language].askPincode, "none", "collecting");
     }
   }
 
   // LLM sees PII-masked text only. Code restores placeholders and decides actions.
   const { todayIst, maxIst } = getReattemptWindowIst(now);
-  const masked = maskForPrompt(customerText, knownPii);
   const llmResult = await deps.llm.run(buildSystemPrompt(todayIst, maxIst), buildUserPrompt(masked.text, language));
   usage = llmResult.usage;
   modelUsed = llmResult.modelUsed;
@@ -250,6 +327,18 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
   const out = llmResult.output;
   const restore = masked.restore;
   const replyLanguage = resolveReplyLanguage(state.language, customerText, out.detected_language);
+  // Diagnostic extracted values stay masked (placeholder if the LLM echoed one).
+  const maskDiagnosticValue = (raw: string | null | undefined): string | null =>
+    raw ? maskForPrompt(raw, effectiveKnown).text : null;
+  diagnostics.extracted = {
+    slot: maskDiagnosticValue(out.extracted.slot),
+    date: maskDiagnosticValue(out.extracted.date),
+    address_line1: maskDiagnosticValue(out.extracted.address_line1),
+    landmark: maskDiagnosticValue(out.extracted.landmark),
+    city: maskDiagnosticValue(out.extracted.city),
+    pincode: maskDiagnosticValue(out.extracted.pincode),
+    payment_switch: out.extracted.payment_switch ?? null,
+  };
   const extracted = {
     slot: out.extracted.slot ? restore(out.extracted.slot) : null,
     date: out.extracted.date ? restore(out.extracted.date) : null,
@@ -309,12 +398,21 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
 
   if (state.reasonCode === "ADDRESS_ISSUE" && (out.intent === "address_update" || extracted.address_line1 || extracted.pincode)) {
     const valid = await validateAddressFields(merged, pincodeChecker);
+    diagnostics.validation = {
+      stage: "address",
+      ok: valid.ok,
+      reason: valid.ok ? "validated" : valid.reason,
+      missingField: valid.ok ? undefined : valid.missingField,
+    };
     if (!valid.ok) {
       next.pendingAction = "address_update";
-      const message = valid.missingField === "pincode" ? TEMPLATES[replyLanguage].askPincode : TEMPLATES[replyLanguage].askAddress;
-      return finish(message, "none", "collecting");
+      // Ask only for the genuinely missing/invalid field, and never twice for the same field.
+      if (state.askedFor === valid.missingField) return handOver(replyLanguage);
+      next.askedFor = valid.missingField;
+      return finish(TEMPLATES[replyLanguage].askField(valid.missingField), "none", "collecting");
     }
     next.collected = { ...next.collected, ...valid.value };
+    next.askedFor = null;
     next.pendingAction = "address_update";
     next.phase = "awaiting_confirmation";
     return finish(
@@ -327,11 +425,17 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
   // Reattempt path (all reason codes can accept a customer-proposed reattempt).
   if (out.intent === "reattempt" || extracted.date || extracted.slot) {
     const valid = validateReattemptFields(merged, now);
+    diagnostics.validation = {
+      stage: "reattempt",
+      ok: valid.ok,
+      reason: valid.ok ? "validated" : valid.reason,
+    };
     if (!valid.ok) {
       return finish(TEMPLATES[replyLanguage].askReattempt, "none", "collecting");
     }
     next.collected.date = valid.date;
     next.collected.slot = valid.slot;
+    next.askedFor = null;
     next.pendingAction = "reattempt";
     next.phase = "awaiting_confirmation";
     return finish(TEMPLATES[replyLanguage].reattemptConfirm(valid.date, valid.slot), "none", "awaiting_confirmation");

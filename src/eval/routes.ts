@@ -16,8 +16,9 @@ import {
   type AgentTurnResult,
   type CollectedFields,
 } from "../agent/stateMachine.js";
-import { TEMPLATES } from "../agent/templates.js";
+import { TEMPLATES, type AddressField } from "../agent/templates.js";
 import { tmsPincodeChecker } from "../agent/validators.js";
+import { maskForPrompt } from "../lib/piiPrompt.js";
 import { emptyUsage } from "../llm/types.js";
 
 const startSchema = z.object({
@@ -53,6 +54,7 @@ function stateFromRecord(
     phase: record.state as AgentPhase,
     collected: (record.collected ?? {}) as CollectedFields,
     pendingAction: (record.pendingAction as AgentOutcomeAction | null) ?? null,
+    askedFor: (record.askedFor as AddressField | null) ?? null,
     redirectCount: record.redirectCount,
     optedOut: record.optedOut,
     handedOver: record.handedOver,
@@ -121,6 +123,7 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
         brand: ndr.brand ?? null,
         reasonCode,
         language: opening.language,
+        existingAddress: ndr.address,
         openingText: opening.text,
         openingLanguage: opening.language,
       });
@@ -196,6 +199,16 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
           modelUsed: null,
           usage: emptyUsage(),
           fallbackUsed: false,
+          diagnostics: {
+            maskedText: maskForPrompt(text, {
+              addressLine1: safe.collected.line1,
+              landmark: safe.collected.landmark,
+              city: safe.collected.city,
+              pincode: safe.collected.pincode,
+            }).text,
+            extracted: {},
+            validation: null,
+          },
         };
         deps.agentDeps.logger?.({
           model: null,
@@ -228,6 +241,7 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
             language: result.state.language,
             collected: result.state.collected as Record<string, unknown>,
             pendingAction: result.state.pendingAction,
+            askedFor: result.state.askedFor ?? null,
             redirectCount: result.state.redirectCount,
             optedOut: result.state.optedOut,
             handedOver: result.state.handedOver,

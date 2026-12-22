@@ -57,4 +57,36 @@ describe("code-owned validators", () => {
       if (!res.ok) expect(res.missingField).toBe("pincode");
     }
   });
+
+  it("accepts every gold pincode in the sample set and rejects the 5-digit bad pincodes", async () => {
+    // Same rule as scripts/replay-samples.ts localPincodeChecker / TMS sandbox.
+    const replayChecker = async (pincode: string) => {
+      const valid = /^\d{6}$/.test(pincode);
+      return { valid, serviceable: valid && pincode !== "999999" };
+    };
+    const goldPincodes = [
+      "110016",
+      "226010",
+      "400021",
+      "411021",
+      "500032",
+      "560038",
+      "600020",
+      "641012",
+      "800012",
+    ];
+    for (const pincode of goldPincodes) {
+      const res = await validateAddressFields({ ...fullAddress, pincode }, replayChecker);
+      expect(res.ok, `gold pincode ${pincode} must be accepted`).toBe(true);
+    }
+    const rejectedPincodes = ["11001", "22601", "40002", "41102", "64101", "80001"];
+    for (const pincode of rejectedPincodes) {
+      const res = await validateAddressFields({ ...fullAddress, pincode }, replayChecker);
+      expect(res.ok, `bad pincode ${pincode} must be rejected`).toBe(false);
+      if (!res.ok) {
+        expect(res.missingField).toBe("pincode");
+        expect(res.reason).toBe("pincode must be 6 digits");
+      }
+    }
+  });
 });

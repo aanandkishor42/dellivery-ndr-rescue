@@ -10,6 +10,7 @@ import type {
   HealthChecker,
   MessageRecord,
 } from "./repo.js";
+import { seedCollectedFromAddress } from "./repo.js";
 
 const { Pool } = pg;
 
@@ -60,9 +61,17 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       );
 
       await client.query(
-        `INSERT INTO conversation_state (conversation_id, state, reason_code, language, updated_at)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [id, "opened", input.reasonCode, input.language ?? null, now],
+        `INSERT INTO conversation_state
+           (conversation_id, state, reason_code, language, collected, asked_for, updated_at)
+         VALUES ($1, $2, $3, $4, $5, NULL, $6)`,
+        [
+          id,
+          "opened",
+          input.reasonCode,
+          input.language ?? null,
+          JSON.stringify(seedCollectedFromAddress(input.existingAddress)),
+          now,
+        ],
       );
 
       await client.query(
@@ -157,7 +166,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
 
   async getAgentState(conversationId: string): Promise<AgentStateRecord | null> {
     const res = await this.pool.query(
-      `SELECT conversation_id, state, reason_code, language, collected, pending_action,
+      `SELECT conversation_id, state, reason_code, language, collected, pending_action, asked_for,
               redirect_count, opted_out, handed_over, outcome_action, outcome_status
        FROM conversation_state WHERE conversation_id = $1`,
       [conversationId],
@@ -172,6 +181,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       language: (row.language as string | null) ?? null,
       collected: (row.collected as Record<string, unknown>) ?? {},
       pendingAction: typeof pending === "string" ? pending : null,
+      askedFor: (row.asked_for as string | null) ?? null,
       redirectCount: Number(row.redirect_count ?? 0),
       optedOut: Boolean(row.opted_out),
       handedOver: Boolean(row.handed_over),
@@ -187,15 +197,16 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       await client.query("BEGIN");
       await client.query(
         `INSERT INTO conversation_state
-          (conversation_id, state, reason_code, language, collected, pending_action,
+          (conversation_id, state, reason_code, language, collected, pending_action, asked_for,
            redirect_count, opted_out, handed_over, outcome_action, outcome_status, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
          ON CONFLICT (conversation_id) DO UPDATE SET
            state = EXCLUDED.state,
            reason_code = EXCLUDED.reason_code,
            language = EXCLUDED.language,
            collected = EXCLUDED.collected,
            pending_action = EXCLUDED.pending_action,
+           asked_for = EXCLUDED.asked_for,
            redirect_count = EXCLUDED.redirect_count,
            opted_out = EXCLUDED.opted_out,
            handed_over = EXCLUDED.handed_over,
@@ -209,6 +220,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
           state.language ?? null,
           JSON.stringify(state.collected),
           state.pendingAction ? JSON.stringify(state.pendingAction) : null,
+          state.askedFor ?? null,
           state.redirectCount,
           state.optedOut,
           state.handedOver,

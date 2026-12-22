@@ -26,8 +26,9 @@ flowchart LR
     `reason_code`, `language`, `status`, `created_at`, `updated_at`,
     `last_customer_message_at`, `last_agent_message_at`.
 - `messages`: `id`, `conversation_id`, `role`, `text`, `language`, `metadata`, `created_at`.
-- `conversation_state` (`001_init.sql`, extended by `003_agent_state.sql`): `state` (agent phase),
-  `reason_code`, `language`, `collected` (validated fields), `pending_action`, `redirect_count`,
+- `conversation_state` (`001_init.sql`, extended by `003_agent_state.sql` and `004_agent_ask_tracking.sql`): `state` (agent phase),
+  `reason_code`, `language`, `collected` (NDR-seeded + validated fields), `pending_action`, `asked_for`
+  (last genuinely missing address field asked once), `redirect_count`,
   `opted_out`, `handed_over`, `outcome_action`, `outcome_status`, `updated_at`.
 - `agent_turns` (`003_agent_state.sql`): one row per agent turn with `turn_index`, `model`
   (model name only), prompt/completion/total tokens, `fallback_used`, `handed_over`, `outcome_action`.
@@ -69,14 +70,21 @@ flowchart LR
   templated fallback in the customer's language with human takeover. Primary 429/500/503 -> one backoff -> same request
   on `LLM_FALLBACK_MODEL` -> templated fallback + human takeover if that also fails. Model names come from env, never
   hard-coded; only model names and token counts are logged/stored.
+- **NDR defaults + targeted asks** (`src/agent/stateMachine.ts`, `src/eval/routes.ts`): `conversation_state.collected` is
+  seeded from the NDR `address` on file (`city` and any known address fields); customer-extracted fields override defaults.
+  Only the first missing/invalid address field is asked (via `askField`, in the customer's language); the same field is
+  never asked twice — a still-missing field hands over to a human. Confirmation is only accepted from `awaiting_confirmation`,
+  so a rejected address cannot skip validation on "Yes, correct".
 - **Validation in code** (`src/agent/validators.ts`, `src/lib/time.ts`): IST date today..+3 (not Sunday), slot
   `morning|afternoon|evening`, 6-digit pincode + `GET /v1/pincodes/{pincode}` valid and serviceable, address requires
   line1/landmark/city/pincode. Invalid values are rejected and re-asked; a pincode correction is handled in code
-  without another LLM call.
+  without another LLM call. Validation results and PII-masked extracted values are returned as `diagnostics` on each turn.
 - **Outbound guardrail**: every outbound message is checked for money-off promises and internal reason codes / technical
   text and replaced with a safe template. "I never ordered this" enters the RTO-confirmation path with no argument.
-- **Replay harness** (`scripts/replay-samples.ts`): replays `docs/source/sample_conversations.jsonl` through the agent
-  with `--limit` and `--delay-ms`, printing accuracy by language/reason, field accuracy, and token usage.
+- **Replay harness** (`scripts/replay-samples.ts`, `src/agent/scorer.ts`): replays `docs/source/sample_conversations.jsonl`
+  through the agent with `--id`, `--offset`, `--limit`, `--delay-ms`, `--verbose`, `--quiet` (default). Verbose prints
+  PII-masked customer text, extracted fields, state before/after, validator rejection, and masked reply per turn.
+  `scoreConversation` treats `gold=no_reply` as correct for zero agent turns or exactly one `reminder` action.
 
 ## Sequence: one eval conversation (P2 + P3 agent)
 
@@ -89,9 +97,9 @@ sequenceDiagram
   E->>A: POST /api/eval/conversations {awb, tms_api_key}
   A->>A: encrypt tms_api_key; SHA-256 tenant_key
   A->>T: GET /v1/ndr?awb=... (Bearer key)
-  T-->>A: NDR item (reason_code, preferred_language)
+  T-->>A: NDR item (reason_code, preferred_language, address)
   A->>A: templated opening (5 reason codes x 4 languages)
-  A->>D: INSERT conversation (tenant_key, tms_key_encrypted) + opening message
+  A->>D: INSERT conversation (tenant_key, tms_key_encrypted) + opening message + NDR-seeded collected state
   A-->>E: {conversation_id, messages:[{text}]}
   E->>A: POST /api/eval/conversations/:id/messages {text}
   A->>D: load conversation by id (tenant scoped) + agent state

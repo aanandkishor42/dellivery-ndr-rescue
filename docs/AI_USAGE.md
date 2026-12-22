@@ -136,3 +136,41 @@ Running log of what AI generated and what I (developer) reviewed/changed. (Per A
 - No real `.env` was read, printed, created, or edited by AI.
 - `npm test` (11 files, 76 tests) and `npm run build` passed; no DB migration, live server start, or replay script was run by AI.
 - P4 (TMS write-backs) was not started.
+
+## P3 replay fixes — diagnosis, NDR defaults, targeted asks, diagnostics & scorer (2026-12-22)
+
+**User replay result (20 samples): 15/20.** Failures: CONV001 (en), CONV005 (hinglish), CONV020 (hinglish) with
+`gold=address_update got=none` while extracted line1/landmark/pincode were each 3/3; CONV003 and CONV016 `gold=no_reply got=none` with zero agent turns.
+
+**Code-level diagnosis (not guessed):**
+- Address customer texts omit `city`; `validateAddressFields` rejected with `missingField: "city"` and the generic
+  `askAddress` re-asked the whole address. `pendingAction="address_update"` with phase `collecting` let turn 2
+  (`"Yes, correct"` / `"Haan sahi hai"`) skip confirmation, call the LLM a second time, and return `none`, never
+  `ready_to_write`. Replay `fieldChecks` counted extracted fields from `state.collected` even while status was `collecting`.
+- Pincode validation was **not** the cause: the replay checker matches the TMS sandbox rule (`/^\d{6}$/` and
+  `!== "999999"`); all 9 dataset gold pincodes pass, the 6 rejected pincodes are 5-digit and correctly rejected.
+- Scorer had no `no_reply` path: `finalAction([])` returned `"none"`, so every `gold=no_reply` sample was an automatic MISS.
+
+**AI-generated:**
+- `scripts/replay-samples.ts`: added `--id`, `--verbose`, `--quiet` (default), `--offset`; per-turn PII-masked diagnostics
+  (customer text, extracted fields, state before/after, validator rejection, masked reply); `--quiet` hides `[llm]` lines.
+- `src/agent/templates.ts`: `askField(field)` in all 4 languages so only the genuinely missing/invalid field is asked.
+- `src/agent/stateMachine.ts`: `initialAgentState(..., existingAddress?)` seeds NDR city/address defaults; NDR-seeded values
+  are included in `effectiveKnown` for PII masking; `askedFor` tracking asks a missing field once then hands over;
+  confirmation accepted only from `awaiting_confirmation`; `diagnostics` on `AgentTurnResult`; `"reminder"` action reserved.
+- `migrations/004_agent_ask_tracking.sql`, `src/db/{repo,pgRepo,memoryRepo}.ts`, `src/eval/routes.ts`: persist
+  `existingAddress` into `collected` at conversation start and persist `asked_for` across turns; pass `ndr.address` from
+  `/api/eval/conversations`.
+- `src/agent/scorer.ts`: `scoreConversation` returns `no_reply` for zero turns or exactly one `reminder` action, otherwise
+  the last non-`none` action.
+- Regression tests in `tests/agent/{stateMachine,scorer,validators}.test.ts` and `tests/eval/routes.test.ts` covering NDR
+  defaults, targeted once-only asks + handover, `asked_for` persistence, `no_reply` scorer, gold/rejected sample pincodes,
+  and PII-masked diagnostics. Updated `README.md`, `ARCHITECTURE.md`, and this log.
+
+**Human-reviewed/changed:**
+- User should run `npm run migrate` for `004_agent_ask_tracking.sql`, `npm test`, `npm run build`, then replay
+  `--id CONV001 --verbose` and `--offset 20 --limit 20 --delay-ms 200` (AI ran none of these).
+
+**Notes:**
+- No real `.env` was read, printed, created, or edited by AI. No per-sample ID special cases; all fixes are root-cause.
+- P4 (TMS write-backs) was not started.

@@ -9,6 +9,7 @@ import type {
   HealthChecker,
   MessageRecord,
 } from "./repo.js";
+import { seedCollectedFromAddress } from "./repo.js";
 
 export class InMemoryRepo implements ConversationRepo, HealthChecker {
   readonly conversations = new Map<string, ConversationRecord>();
@@ -43,8 +44,9 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       state: "opened",
       reasonCode: conv.reasonCode,
       language: conv.language ?? null,
-      collected: {},
+      collected: seedCollectedFromAddress(input.existingAddress),
       pendingAction: null,
+      askedFor: null,
       redirectCount: 0,
       optedOut: false,
       handedOver: false,
