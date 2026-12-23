@@ -1,23 +1,34 @@
-import crypto from "node:crypto";
+﻿import crypto from "node:crypto";
 import type {
+  ActionLedgerRecord,
+  ActionLedgerStatus,
   AgentStateRecord,
   AgentTurnUsageRecord,
   AppendMessageInput,
   ConversationRecord,
   ConversationRepo,
   CreateConversationInput,
+  DueReminder,
   HealthChecker,
   MessageRecord,
+  NdrIngestInput,
+  TimelineEventInput,
+  UpsertActionLedgerInput,
 } from "./repo.js";
 import { seedCollectedFromAddress } from "./repo.js";
 
 export class InMemoryRepo implements ConversationRepo, HealthChecker {
-  readonly conversations = new Map<string, ConversationRecord>();
+  readonly conversations = new Map<string, ConversationRecord & { resolvedAt?: string | null }>();
   readonly encryptedKeys = new Map<string, string>();
   readonly messages: MessageRecord[] = [];
   readonly agentStates = new Map<string, AgentStateRecord>();
   readonly agentTurns: AgentTurnUsageRecord[] = [];
+  readonly timeline: Array<{ tenantKey: string; conversationId: string | null; awb: string; eventType: string; detail: Record<string, unknown>; createdAt: string }> = [];
+  readonly actions = new Map<string, ActionLedgerRecord>();
+  readonly reminders = new Map<string, { id: number; conversationId: string; tenantKey: string; awb: string; dueAt: string; status: "pending" | "sent" | "cancelled"; attempts: number; sentAt?: string | null }>();
+  readonly ndrEvents = new Set<string>(); // tenantKey::ndrId
   private messageId = 1;
+  private reminderId = 1;
   dbHealthy = true;
 
   async checkDb(): Promise<void> {
@@ -36,6 +47,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       language: input.language ?? null,
       status: "awaiting_customer",
       createdAt: now,
+      resolvedAt: null,
     };
     this.conversations.set(conv.id, conv);
     this.encryptedKeys.set(conv.id, input.tmsKeyEncrypted);
@@ -110,11 +122,174 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     this.agentTurns.push({ ...usage });
     const conv = this.conversations.get(state.conversationId);
     if (conv) {
-      conv.status = state.optedOut || state.state === "closed_abuse"
-        ? "closed"
-        : state.handedOver
-          ? "handed_over"
-          : "awaiting_customer";
+      // Preserve terminal resolved/closed statuses set by writeback/reminder flows.
+      if (conv.status !== "resolved" && conv.status !== "closed") {
+        conv.status = state.optedOut || state.state === "closed_abuse"
+          ? "closed"
+          : state.handedOver
+            ? "handed_over"
+            : "awaiting_customer";
+      }
     }
+  }
+
+  async appendTimelineEvent(input: TimelineEventInput): Promise<void> {
+    this.timeline.push({
+      tenantKey: input.tenantKey,
+      conversationId: input.conversationId ?? null,
+      awb: input.awb,
+      eventType: input.eventType,
+      detail: { ...input.detail },
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  async listTimeline(awb: string, tenantKey?: string): Promise<Array<{ eventType: string; detail: Record<string, unknown>; createdAt: string }>> {
+    return this.timeline
+      .filter((t) => t.awb === awb && (!tenantKey || t.tenantKey === tenantKey))
+      .map((t) => ({ eventType: t.eventType, detail: { ...t.detail }, createdAt: t.createdAt }));
+  }
+
+  private actionKey(conversationId: string, actionType: string): string {
+    return `${conversationId}::${actionType}`;
+  }
+
+  async getActionLedger(conversationId: string, actionType: string): Promise<ActionLedgerRecord | null> {
+    return this.actions.get(this.actionKey(conversationId, actionType)) ?? null;
+  }
+
+  async getActionLedgerById(id: string): Promise<ActionLedgerRecord | null> {
+    for (const a of this.actions.values()) if (a.id === id) return a;
+    return null;
+  }
+
+  async insertActionLedgerPending(input: UpsertActionLedgerInput): Promise<ActionLedgerRecord> {
+    const k = this.actionKey(input.conversationId, input.actionType);
+    const existing = this.actions.get(k);
+    if (existing) return existing; // idempotent insert: keep existing logical row
+    const now = new Date().toISOString();
+    const rec: ActionLedgerRecord = {
+      id: input.id,
+      tenantKey: input.tenantKey,
+      conversationId: input.conversationId,
+      awb: input.awb,
+      actionType: input.actionType,
+      normalizedPayload: { ...input.normalizedPayload },
+      status: input.status,
+      tmsResponse: input.tmsResponse ?? null,
+      error: input.error ?? null,
+      createdAt: now,
+      updatedAt: now,
+      lastVerifiedAt: input.lastVerifiedAt ?? null,
+    };
+    this.actions.set(k, rec);
+    return rec;
+  }
+
+  async updateActionLedger(input: UpsertActionLedgerInput): Promise<ActionLedgerRecord> {
+    const k = this.actionKey(input.conversationId, input.actionType);
+    const existing = this.actions.get(k);
+    if (!existing) {
+      return this.insertActionLedgerPending(input);
+    }
+    existing.status = input.status;
+    existing.tmsResponse = input.tmsResponse ?? existing.tmsResponse ?? null;
+    existing.error = input.error ?? null;
+    existing.updatedAt = new Date().toISOString();
+    existing.lastVerifiedAt = input.lastVerifiedAt ?? existing.lastVerifiedAt ?? null;
+    // keep original deterministic id/payload
+    return existing;
+  }
+
+  async markConversationResolved(input: { conversationId: string; tenantKey: string; resolvedAt: string }): Promise<void> {
+    const conv = this.conversations.get(input.conversationId);
+    if (!conv || conv.tenantKey !== input.tenantKey) return;
+    conv.status = "resolved";
+    conv.resolvedAt = input.resolvedAt;
+  }
+
+  async markConversationHandedOver(input: { conversationId: string; tenantKey: string; reason: string }): Promise<void> {
+    const conv = this.conversations.get(input.conversationId);
+    if (!conv || conv.tenantKey !== input.tenantKey) return;
+    conv.status = "handed_over";
+    const state = this.agentStates.get(input.conversationId);
+    if (state) {
+      state.handedOver = true;
+      state.state = "handed_over";
+    }
+  }
+
+  async scheduleReminder(input: { conversationId: string; tenantKey: string; awb: string; dueAt: string }): Promise<void> {
+    const existing = this.reminders.get(input.conversationId);
+    if (existing) {
+      // Only one reminder may ever be sent. If already sent/cancelled, do not create another.
+      if (existing.status === "sent") return;
+      if (existing.status === "pending") {
+        existing.dueAt = input.dueAt; // reschedule pending reminder (customer replied)
+        existing.awb = input.awb;
+        return;
+      }
+      return;
+    }
+    this.reminders.set(input.conversationId, {
+      id: this.reminderId++,
+      conversationId: input.conversationId,
+      tenantKey: input.tenantKey,
+      awb: input.awb,
+      dueAt: input.dueAt,
+      status: "pending",
+      attempts: 0,
+    });
+  }
+
+  async cancelReminder(conversationId: string): Promise<void> {
+    const r = this.reminders.get(conversationId);
+    if (r && r.status === "pending") r.status = "cancelled";
+  }
+
+  async claimDueReminders(nowIso: string, limit: number): Promise<DueReminder[]> {
+    const due = [...this.reminders.values()]
+      .filter((r) => r.status === "pending" && r.dueAt <= nowIso)
+      .sort((a, b) => a.dueAt.localeCompare(b.dueAt))
+      .slice(0, limit);
+    const out: DueReminder[] = [];
+    for (const r of due) {
+      r.attempts += 1;
+      const conv = this.conversations.get(r.conversationId);
+      const state = this.agentStates.get(r.conversationId);
+      // skip if conversation is already closed/resolved/handed_over
+      if (!conv || conv.status === "resolved" || conv.status === "closed" || conv.status === "handed_over") {
+        r.status = "cancelled";
+        continue;
+      }
+      out.push({
+        id: r.id,
+        conversationId: r.conversationId,
+        tenantKey: r.tenantKey,
+        awb: r.awb,
+        dueAt: r.dueAt,
+        status: r.status,
+        attempts: r.attempts,
+        language: state?.language ?? conv.language ?? "en",
+        brand: conv.brand ?? null,
+      });
+    }
+    return out;
+  }
+
+  async markReminderSent(id: number, sentAt: string): Promise<void> {
+    for (const r of this.reminders.values()) {
+      if (r.id === id) {
+        r.status = "sent";
+        r.sentAt = sentAt;
+      }
+    }
+  }
+
+  async ingestNdrEvent(input: NdrIngestInput): Promise<{ inserted: boolean }> {
+    const key = `${input.tenantKey}::${input.ndrId}`;
+    if (this.ndrEvents.has(key)) return { inserted: false };
+    this.ndrEvents.add(key);
+    return { inserted: true };
   }
 }

@@ -1,4 +1,9 @@
-export type ConversationStatus = "open" | "awaiting_customer" | "handed_over" | "closed";
+export type ConversationStatus =
+  | "open"
+  | "awaiting_customer"
+  | "handed_over"
+  | "closed"
+  | "resolved";
 
 export type ConversationRecord = {
   id: string;
@@ -10,6 +15,7 @@ export type ConversationRecord = {
   language?: string | null;
   status: ConversationStatus;
   createdAt: string;
+  resolvedAt?: string | null;
 };
 
 export type MessageRecord = {
@@ -76,6 +82,9 @@ export type AgentStateRecord = {
   handedOver: boolean;
   outcomeAction?: string | null;
   outcomeStatus?: string | null;
+  writebackStatus?: string | null;
+  lastActionType?: string | null;
+  lastActionIdempotencyKey?: string | null;
 };
 
 export type AgentTurnUsageRecord = {
@@ -97,8 +106,103 @@ export interface ConversationRepo {
   listMessages(conversationId: string, tenantKey?: string): Promise<MessageRecord[]>;
   getAgentState(conversationId: string): Promise<AgentStateRecord | null>;
   saveAgentTurn(state: AgentStateRecord, usage: AgentTurnUsageRecord): Promise<void>;
+
+  // P4: timeline / ledger / reminders / ingestion
+  appendTimelineEvent(input: TimelineEventInput): Promise<void>;
+  listTimeline(awb: string, tenantKey?: string): Promise<Array<{ eventType: string; detail: Record<string, unknown>; createdAt: string }>>;
+
+  getActionLedger(conversationId: string, actionType: string): Promise<ActionLedgerRecord | null>;
+  getActionLedgerById(id: string): Promise<ActionLedgerRecord | null>;
+  insertActionLedgerPending(input: UpsertActionLedgerInput): Promise<ActionLedgerRecord>;
+  updateActionLedger(input: UpsertActionLedgerInput): Promise<ActionLedgerRecord>;
+
+  markConversationResolved(input: { conversationId: string; tenantKey: string; resolvedAt: string }): Promise<void>;
+  markConversationHandedOver(input: { conversationId: string; tenantKey: string; reason: string }): Promise<void>;
+
+  scheduleReminder(input: { conversationId: string; tenantKey: string; awb: string; dueAt: string }): Promise<void>;
+  cancelReminder(conversationId: string): Promise<void>;
+  claimDueReminders(nowIso: string, limit: number): Promise<DueReminder[]>;
+  markReminderSent(id: number, sentAt: string): Promise<void>;
+
+  ingestNdrEvent(input: NdrIngestInput): Promise<{ inserted: boolean }>;
 }
 
 export interface HealthChecker {
   checkDb(): Promise<void>;
 }
+
+export type TimelineEventType =
+  | "ndr_received"
+  | "conversation_started"
+  | "customer_message"
+  | "agent_message"
+  | "state_transition"
+  | "tms_call"
+  | "writeback_result"
+  | "takeover"
+  | "reminder_sent"
+  | "closure";
+
+export type TimelineEventInput = {
+  tenantKey: string;
+  conversationId?: string | null;
+  awb: string;
+  eventType: TimelineEventType;
+  detail: Record<string, unknown>; // masked only; never plaintext PII/keys
+};
+
+export type ActionLedgerStatus = "pending" | "succeeded" | "failed" | "unknown";
+
+export type ActionLedgerRecord = {
+  id: string; // deterministic idempotency key
+  tenantKey: string;
+  conversationId: string;
+  awb: string;
+  actionType: string;
+  normalizedPayload: Record<string, unknown>;
+  status: ActionLedgerStatus;
+  tmsResponse?: Record<string, unknown> | null; // masked summary only
+  error?: Record<string, unknown> | null;
+  createdAt: string;
+  updatedAt: string;
+  lastVerifiedAt?: string | null;
+};
+
+export type UpsertActionLedgerInput = {
+  id: string;
+  tenantKey: string;
+  conversationId: string;
+  awb: string;
+  actionType: string;
+  normalizedPayload: Record<string, unknown>;
+  status: ActionLedgerStatus;
+  tmsResponse?: Record<string, unknown> | null;
+  error?: Record<string, unknown> | null;
+  lastVerifiedAt?: string | null;
+};
+
+export type ReminderRecord = {
+  id: number;
+  conversationId: string;
+  tenantKey: string;
+  awb: string;
+  dueAt: string;
+  status: "pending" | "sent" | "cancelled";
+  attempts: number;
+};
+
+export type DueReminder = ReminderRecord & {
+  language?: string | null;
+  brand?: string | null;
+};
+
+export type NdrIngestInput = {
+  tenantKey: string;
+  ndrId: string;
+  awb: string;
+  brand?: string | null;
+  reasonCode: string;
+  attemptedAt?: string | null;
+  payload: Record<string, unknown>; // raw TMS NDR payload (system record) - never log
+  source: "poll" | "webhook";
+};

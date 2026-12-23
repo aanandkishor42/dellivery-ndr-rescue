@@ -99,12 +99,12 @@ export class PgRepo implements ConversationRepo, HealthChecker {
   async getConversation(id: string, tenantKey?: string): Promise<ConversationRecord | null> {
     const res = tenantKey
       ? await this.pool.query(
-          `SELECT id, tenant_key, awb, ndr_id, brand, reason_code, language, status, created_at
+          `SELECT id, tenant_key, awb, ndr_id, brand, reason_code, language, status, created_at, resolved_at
            FROM conversations WHERE id = $1 AND tenant_key = $2`,
           [id, tenantKey],
         )
       : await this.pool.query(
-          `SELECT id, tenant_key, awb, ndr_id, brand, reason_code, language, status, created_at
+          `SELECT id, tenant_key, awb, ndr_id, brand, reason_code, language, status, created_at, resolved_at
            FROM conversations WHERE id = $1`,
           [id],
         );
@@ -167,7 +167,8 @@ export class PgRepo implements ConversationRepo, HealthChecker {
   async getAgentState(conversationId: string): Promise<AgentStateRecord | null> {
     const res = await this.pool.query(
       `SELECT conversation_id, state, reason_code, language, collected, pending_action, asked_for,
-              pincode_retries, redirect_count, opted_out, handed_over, outcome_action, outcome_status
+              pincode_retries, redirect_count, opted_out, handed_over, outcome_action, outcome_status,
+              writeback_status, last_action_type, last_action_idempotency_key
        FROM conversation_state WHERE conversation_id = $1`,
       [conversationId],
     );
@@ -188,6 +189,9 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       handedOver: Boolean(row.handed_over),
       outcomeAction: (row.outcome_action as string | null) ?? null,
       outcomeStatus: (row.outcome_status as string | null) ?? null,
+      writebackStatus: (row.writeback_status as string | null) ?? null,
+      lastActionType: (row.last_action_type as string | null) ?? null,
+      lastActionIdempotencyKey: (row.last_action_idempotency_key as string | null) ?? null,
     };
   }
 
@@ -199,8 +203,9 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       await client.query(
         `INSERT INTO conversation_state
           (conversation_id, state, reason_code, language, collected, pending_action, asked_for,
-           pincode_retries, redirect_count, opted_out, handed_over, outcome_action, outcome_status, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+           pincode_retries, redirect_count, opted_out, handed_over, outcome_action, outcome_status,
+           writeback_status, last_action_type, last_action_idempotency_key, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
          ON CONFLICT (conversation_id) DO UPDATE SET
            state = EXCLUDED.state,
            reason_code = EXCLUDED.reason_code,
@@ -214,6 +219,9 @@ export class PgRepo implements ConversationRepo, HealthChecker {
            handed_over = EXCLUDED.handed_over,
            outcome_action = EXCLUDED.outcome_action,
            outcome_status = EXCLUDED.outcome_status,
+           writeback_status = EXCLUDED.writeback_status,
+           last_action_type = EXCLUDED.last_action_type,
+           last_action_idempotency_key = EXCLUDED.last_action_idempotency_key,
            updated_at = EXCLUDED.updated_at`,
         [
           state.conversationId,
@@ -229,6 +237,9 @@ export class PgRepo implements ConversationRepo, HealthChecker {
           state.handedOver,
           state.outcomeAction ?? null,
           state.outcomeStatus ?? null,
+          state.writebackStatus ?? null,
+          state.lastActionType ?? null,
+          state.lastActionIdempotencyKey ?? null,
           now,
         ],
       );
@@ -257,15 +268,22 @@ export class PgRepo implements ConversationRepo, HealthChecker {
         ],
       );
 
-      const conversationStatus = state.optedOut || state.state === "closed_abuse"
-        ? "closed"
-        : state.handedOver
-          ? "handed_over"
-          : "awaiting_customer";
-      await client.query(
-        `UPDATE conversations SET status = $2, updated_at = $3 WHERE id = $1`,
-        [state.conversationId, conversationStatus, now],
-      );
+      // Preserve terminal resolved/closed status set by writeback/reminder flows.
+      const current = await client.query(`SELECT status FROM conversations WHERE id = $1`, [state.conversationId]);
+      const currentStatus = String(current.rows[0]?.status ?? "");
+      if (currentStatus !== "resolved" && currentStatus !== "closed") {
+        const conversationStatus = state.optedOut || state.state === "closed_abuse"
+          ? "closed"
+          : state.handedOver
+            ? "handed_over"
+            : "awaiting_customer";
+        await client.query(
+          `UPDATE conversations SET status = $2, updated_at = $3 WHERE id = $1`,
+          [state.conversationId, conversationStatus, now],
+        );
+      } else {
+        await client.query(`UPDATE conversations SET updated_at = $2 WHERE id = $1`, [state.conversationId, now]);
+      }
 
       await client.query("COMMIT");
     } catch (err) {
@@ -275,6 +293,181 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       client.release();
     }
   }
+
+  async appendTimelineEvent(input: any): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO event_timeline (tenant_key, conversation_id, awb, event_type, detail, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6)`,
+      [input.tenantKey, input.conversationId ?? null, input.awb, input.eventType, JSON.stringify(input.detail ?? {}), new Date().toISOString()],
+    );
+  }
+
+  async listTimeline(awb: string, tenantKey?: string): Promise<Array<{ eventType: string; detail: Record<string, unknown>; createdAt: string }>> {
+    const res = tenantKey
+      ? await this.pool.query(`SELECT event_type, detail, created_at FROM event_timeline WHERE awb=$1 AND tenant_key=$2 ORDER BY id ASC`, [awb, tenantKey])
+      : await this.pool.query(`SELECT event_type, detail, created_at FROM event_timeline WHERE awb=$1 ORDER BY id ASC`, [awb]);
+    return res.rows.map((r: any) => ({ eventType: String(r.event_type), detail: (r.detail as Record<string, unknown>) ?? {}, createdAt: new Date(String(r.created_at)).toISOString() }));
+  }
+
+  async getActionLedger(conversationId: string, actionType: string): Promise<any> {
+    const res = await this.pool.query(`SELECT * FROM actions_ledger WHERE conversation_id=$1 AND action_type=$2`, [conversationId, actionType]);
+    if (res.rows.length === 0) return null;
+    return mapAction(res.rows[0] as Record<string, unknown>);
+  }
+
+  async getActionLedgerById(id: string): Promise<any> {
+    const res = await this.pool.query(`SELECT * FROM actions_ledger WHERE id=$1`, [id]);
+    if (res.rows.length === 0) return null;
+    return mapAction(res.rows[0] as Record<string, unknown>);
+  }
+
+  async insertActionLedgerPending(input: any): Promise<any> {
+    const now = new Date().toISOString();
+    const res = await this.pool.query(
+      `INSERT INTO actions_ledger
+         (id, tenant_key, conversation_id, awb, action_type, payload, normalized_payload, status, tms_response, error, created_at, updated_at, last_verified_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11,$12)
+       ON CONFLICT (conversation_id, action_type) WHERE conversation_id IS NOT NULL
+       DO NOTHING
+       RETURNING *`,
+      [input.id, input.tenantKey, input.conversationId, input.awb, input.actionType,
+       JSON.stringify(input.normalizedPayload ?? {}), JSON.stringify(input.normalizedPayload ?? {}),
+       input.status, input.tmsResponse ? JSON.stringify(input.tmsResponse) : null,
+       input.error ? JSON.stringify(input.error) : null, now, input.lastVerifiedAt ?? null],
+    );
+    if (res.rows.length > 0) return mapAction(res.rows[0] as Record<string, unknown>);
+    const existing = await this.getActionLedger(input.conversationId, input.actionType);
+    if (!existing) throw new Error('Failed to insert or load action ledger row');
+    return existing;
+  }
+
+  async updateActionLedger(input: any): Promise<any> {
+    const now = new Date().toISOString();
+    const res = await this.pool.query(
+      `UPDATE actions_ledger
+          SET status=$3, tms_response=COALESCE($4, tms_response), error=$5, updated_at=$6, last_verified_at=COALESCE($7, last_verified_at)
+        WHERE conversation_id=$1 AND action_type=$2
+        RETURNING *`,
+      [input.conversationId, input.actionType, input.status,
+       input.tmsResponse ? JSON.stringify(input.tmsResponse) : null,
+       input.error ? JSON.stringify(input.error) : null,
+       now, input.lastVerifiedAt ?? null],
+    );
+    if (res.rows.length === 0) return this.insertActionLedgerPending(input);
+    return mapAction(res.rows[0] as Record<string, unknown>);
+  }
+
+  async markConversationResolved(input: { conversationId: string; tenantKey: string; resolvedAt: string }): Promise<void> {
+    await this.pool.query(
+      `UPDATE conversations SET status='resolved', resolved_at=$3, closed_at=COALESCE(closed_at,$3), updated_at=$3 WHERE id=$1 AND tenant_key=$2`,
+      [input.conversationId, input.tenantKey, input.resolvedAt],
+    );
+  }
+
+  async markConversationHandedOver(input: { conversationId: string; tenantKey: string; reason: string }): Promise<void> {
+    const now = new Date().toISOString();
+    await this.pool.query(`UPDATE conversations SET status='handed_over', updated_at=$3 WHERE id=$1 AND tenant_key=$2`, [input.conversationId, input.tenantKey, now]);
+    await this.pool.query(`UPDATE conversation_state SET handed_over=true, state='handed_over', updated_at=$2 WHERE conversation_id=$1`, [input.conversationId, now]);
+    await this.appendTimelineEvent({ tenantKey: input.tenantKey, conversationId: input.conversationId, awb: (await this.getConversation(input.conversationId, input.tenantKey))?.awb ?? '', eventType: 'takeover', detail: { reason: input.reason } });
+  }
+
+  async scheduleReminder(input: { conversationId: string; tenantKey: string; awb: string; dueAt: string }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO reminders (conversation_id, tenant_key, awb, due_at, status, attempts, created_at)
+       VALUES ($1,$2,$3,$4,'pending',0,$5)
+       ON CONFLICT (conversation_id) DO UPDATE
+         SET due_at = EXCLUDED.due_at, awb = EXCLUDED.awb
+         WHERE reminders.status = 'pending'`,
+      [input.conversationId, input.tenantKey, input.awb, input.dueAt, new Date().toISOString()],
+    );
+  }
+
+  async cancelReminder(conversationId: string): Promise<void> {
+    await this.pool.query(`UPDATE reminders SET status='cancelled' WHERE conversation_id=$1 AND status='pending'`, [conversationId]);
+  }
+
+  async claimDueReminders(nowIso: string, limit: number): Promise<any[]> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const res = await client.query(
+        `SELECT r.id, r.conversation_id, r.tenant_key, r.awb, r.due_at, r.status, r.attempts,
+                c.language, c.brand, c.status AS conv_status
+         FROM reminders r
+         JOIN conversations c ON c.id = r.conversation_id
+         WHERE r.status='pending' AND r.due_at <= $1
+           AND c.status NOT IN ('resolved','closed','handed_over')
+         ORDER BY r.due_at ASC
+         FOR UPDATE OF r SKIP LOCKED
+         LIMIT $2`,
+        [nowIso, limit],
+      );
+      const out = [];
+      for (const row of res.rows as any[]) {
+        await client.query(`UPDATE reminders SET attempts = attempts + 1 WHERE id=$1`, [row.id]);
+        out.push({
+          id: Number(row.id),
+          conversationId: String(row.conversation_id),
+          tenantKey: String(row.tenant_key),
+          awb: String(row.awb),
+          dueAt: new Date(String(row.due_at)).toISOString(),
+          status: row.status,
+          attempts: Number(row.attempts) + 1,
+          language: row.language ?? 'en',
+          brand: row.brand ?? null,
+        });
+      }
+      await client.query(`UPDATE reminders SET status='cancelled' WHERE status='pending' AND due_at <= $1 AND conversation_id IN (SELECT id FROM conversations WHERE status IN ('resolved','closed','handed_over'))`, [nowIso]);
+      await client.query('COMMIT');
+      return out;
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
+  async markReminderSent(id: number, sentAt: string): Promise<void> {
+    await this.pool.query(`UPDATE reminders SET status='sent', sent_at=$2 WHERE id=$1`, [id, sentAt]);
+  }
+
+  async ingestNdrEvent(input: any): Promise<{ inserted: boolean }> {
+    const res = await this.pool.query(
+      `INSERT INTO ndr_events (tenant_key, ndr_id, awb, brand, reason_code, attempted_at, payload, ingested_at, source)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (tenant_key, ndr_id) DO NOTHING
+       RETURNING id`,
+      [input.tenantKey, input.ndrId, input.awb, input.brand ?? null, input.reasonCode, input.attemptedAt ?? null,
+       JSON.stringify(input.payload ?? {}), new Date().toISOString(), input.source],
+    );
+    if ((res.rowCount ?? 0) > 0) {
+      await this.pool.query(
+        `INSERT INTO event_timeline (tenant_key, conversation_id, awb, event_type, detail, created_at)
+         VALUES ($1,NULL,$2,'ndr_received',$3,$4)`,
+        [input.tenantKey, input.awb, JSON.stringify({ ndr_id: input.ndrId, reason_code: input.reasonCode, source: input.source }), new Date().toISOString()],
+      );
+      return { inserted: true };
+    }
+    return { inserted: false };
+  }
+}
+
+function mapAction(row: Record<string, unknown>): any {
+  return {
+    id: String(row.id),
+    tenantKey: String(row.tenant_key),
+    conversationId: String(row.conversation_id),
+    awb: String(row.awb),
+    actionType: String(row.action_type),
+    normalizedPayload: (row.normalized_payload as Record<string, unknown>) ?? (row.payload as Record<string, unknown>) ?? {},
+    status: String(row.status) as any,
+    tmsResponse: (row.tms_response as Record<string, unknown> | null) ?? null,
+    error: (row.error as Record<string, unknown> | null) ?? null,
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    updatedAt: new Date(String(row.updated_at)).toISOString(),
+    lastVerifiedAt: row.last_verified_at ? new Date(String(row.last_verified_at)).toISOString() : null,
+  };
 }
 
 function mapConversation(row: Record<string, unknown>): ConversationRecord {
@@ -288,6 +481,7 @@ function mapConversation(row: Record<string, unknown>): ConversationRecord {
     language: (row.language as string | null) ?? null,
     status: row.status as ConversationRecord["status"],
     createdAt: new Date(String(row.created_at)).toISOString(),
+    resolvedAt: row.resolved_at ? new Date(String(row.resolved_at)).toISOString() : null,
   };
 }
 
