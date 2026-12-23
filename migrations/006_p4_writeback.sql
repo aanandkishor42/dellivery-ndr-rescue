@@ -1,8 +1,32 @@
-﻿-- P4: idempotent write-backs, timeline, reminders.
+-- P4: idempotent write-backs, timeline, reminders.
 
 ALTER TABLE actions_ledger
   ADD COLUMN IF NOT EXISTS normalized_payload jsonb NOT NULL DEFAULT '{}'::jsonb,
   ADD COLUMN IF NOT EXISTS last_verified_at timestamptz;
+
+-- Deduplicate legacy rows before enforcing one-logical-action-per-conversation.
+-- Keep the most authoritative row: succeeded > unknown > pending > failed, then newest.
+DELETE FROM actions_ledger a
+USING actions_ledger b
+WHERE a.conversation_id IS NOT NULL
+  AND a.conversation_id = b.conversation_id
+  AND a.action_type = b.action_type
+  AND a.id <> b.id
+  AND (
+    (
+      CASE a.status WHEN 'succeeded' THEN 4 WHEN 'unknown' THEN 3 WHEN 'pending' THEN 2 WHEN 'failed' THEN 1 ELSE 0 END
+      < CASE b.status WHEN 'succeeded' THEN 4 WHEN 'unknown' THEN 3 WHEN 'pending' THEN 2 WHEN 'failed' THEN 1 ELSE 0 END
+    )
+    OR (
+      CASE a.status WHEN 'succeeded' THEN 4 WHEN 'unknown' THEN 3 WHEN 'pending' THEN 2 WHEN 'failed' THEN 1 ELSE 0 END
+      = CASE b.status WHEN 'succeeded' THEN 4 WHEN 'unknown' THEN 3 WHEN 'pending' THEN 2 WHEN 'failed' THEN 1 ELSE 0 END
+      AND (
+        a.updated_at < b.updated_at
+        OR (a.updated_at = b.updated_at AND a.created_at < b.created_at)
+        OR (a.updated_at = b.updated_at AND a.created_at = b.created_at AND a.id < b.id)
+      )
+    )
+  );
 
 -- One logical action per conversation/action type. The deterministic idempotency key
 -- is stored as id; the ledger row (not a new key) prevents double reschedules.
