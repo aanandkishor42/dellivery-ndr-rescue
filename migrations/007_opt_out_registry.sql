@@ -17,7 +17,7 @@ BEGIN
 END $$;
 
 -- Legacy columns are no longer needed.
-DROP CONSTRAINT IF EXISTS opt_outs_tenant_key_customer_phone_hash_key;
+ALTER TABLE opt_outs DROP CONSTRAINT IF EXISTS opt_outs_tenant_key_customer_phone_hash_key;
 ALTER TABLE opt_outs DROP COLUMN IF EXISTS customer_phone_hash;
 ALTER TABLE opt_outs DROP COLUMN IF EXISTS customer_phone_masked;
 ALTER TABLE opt_outs ALTER COLUMN customer_hash SET NOT NULL;
