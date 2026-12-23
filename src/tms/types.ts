@@ -29,6 +29,7 @@ export type TmsNdrItem = {
   };
   items?: Array<{ sku?: string; name?: string; qty?: number }>;
   status?: "open" | "closed" | string; // present on ?awb= lookup; may be absent in list
+  opted_out?: boolean; // present when the shipment has an opt-out on file
 };
 
 export type TmsNdrListResponse = {

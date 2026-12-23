@@ -22,6 +22,7 @@ export type WritebackDeps = {
   repo: ConversationRepo;
   tmsRegistry: TmsClientRegistry;
   encryptionSecret: string;
+  optOutHashSecret?: string;
   now?: () => Date;
 };
 
@@ -211,7 +212,7 @@ export async function executeWriteback(deps: WritebackDeps, args: {
         const verified = await readAfterWriteVerify(tms, conversation.awb, normalized);
         if (verified.landed) {
           await deps.repo.updateActionLedger({ id: existing.id, tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, actionType: normalized.actionType, normalizedPayload: normalized.payload as Record<string, unknown>, status: "succeeded", tmsResponse: { verified: true, payment_link: verified.paymentLink ?? undefined }, lastVerifiedAt: nowIso });
-          await deps.repo.markConversationResolved({ conversationId: conversation.id, tenantKey: conversation.tenantKey, resolvedAt: nowIso });
+          await finalizeClosed(deps, conversation, normalized, nowIso);
           await deps.repo.cancelReminder(conversation.id);
           await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "writeback_result", detail: { action: normalized.actionType, status: "succeeded", verified: true } });
           await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "closure", detail: { reason: "verified_on_recheck" } });
@@ -245,6 +246,24 @@ export async function executeWriteback(deps: WritebackDeps, args: {
     }
   }
 
+  // Legal opt-out is enforced locally regardless of TMS success, and only the
+  // /opt-out endpoint may be called (never RTO). Store only the HMAC hash.
+  if (normalized.actionType === "opt_out" && conversation.customerHash) {
+    await deps.repo.registerOptOut({
+      tenantKey: conversation.tenantKey,
+      customerHash: conversation.customerHash,
+      awb: conversation.awb,
+      sourceConversationId: conversation.id,
+      source: "stop",
+    });
+    await deps.repo.markConversationOptedOut({
+      conversationId: conversation.id,
+      tenantKey: conversation.tenantKey,
+      at: nowIso,
+      source: "stop",
+    });
+  }
+
   // Decrypt TMS key only inside the TMS call path.
   const apiKey = await loadConversationTmsKey(deps.repo, conversation.id, deps.encryptionSecret);
   const tms = deps.tmsRegistry.forApiKey(apiKey);
@@ -275,7 +294,7 @@ export async function executeWriteback(deps: WritebackDeps, args: {
   try {
     const { response, paymentLink } = await callTms();
     await deps.repo.updateActionLedger({ id: idempotencyKey, tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, actionType: normalized.actionType, normalizedPayload: normalized.payload as Record<string, unknown>, status: "succeeded", tmsResponse: maskTmsResponse(response), lastVerifiedAt: nowIso });
-    await deps.repo.markConversationResolved({ conversationId: conversation.id, tenantKey: conversation.tenantKey, resolvedAt: nowIso });
+    await finalizeClosed(deps, conversation, normalized, nowIso);
     await deps.repo.cancelReminder(conversation.id);
     await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "tms_call", detail: { action: normalized.actionType, idempotencyKey, outcome: "succeeded" } });
     await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "writeback_result", detail: { action: normalized.actionType, status: "succeeded" } });
@@ -289,7 +308,7 @@ export async function executeWriteback(deps: WritebackDeps, args: {
         const verified = await readAfterWriteVerify(tms, conversation.awb, normalized);
         if (verified.landed) {
           await deps.repo.updateActionLedger({ id: idempotencyKey, tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, actionType: normalized.actionType, normalizedPayload: normalized.payload as Record<string, unknown>, status: "succeeded", tmsResponse: { verified: true, payment_link: verified.paymentLink ?? undefined }, lastVerifiedAt: new Date().toISOString() });
-          await deps.repo.markConversationResolved({ conversationId: conversation.id, tenantKey: conversation.tenantKey, resolvedAt: new Date().toISOString() });
+          await finalizeClosed(deps, conversation, normalized, new Date().toISOString());
           await deps.repo.cancelReminder(conversation.id);
           await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "writeback_result", detail: { action: normalized.actionType, status: "succeeded", verified: true } });
           await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "closure", detail: { reason: "writeback_verified_after_ambiguity" } });
@@ -299,7 +318,9 @@ export async function executeWriteback(deps: WritebackDeps, args: {
         // verification unavailable
       }
       await deps.repo.updateActionLedger({ id: idempotencyKey, tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, actionType: normalized.actionType, normalizedPayload: normalized.payload as Record<string, unknown>, status: "unknown", error: { message: "ambiguous_no_verification" }, lastVerifiedAt: new Date().toISOString() });
-      await deps.repo.markConversationHandedOver({ conversationId: conversation.id, tenantKey: conversation.tenantKey, reason: "writeback_unknown" });
+      if (normalized.actionType !== "opt_out") {
+        await deps.repo.markConversationHandedOver({ conversationId: conversation.id, tenantKey: conversation.tenantKey, reason: "writeback_unknown" });
+      }
       await deps.repo.cancelReminder(conversation.id);
       await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "writeback_result", detail: { action: normalized.actionType, status: "unknown" } });
       await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "takeover", detail: { reason: "writeback_unknown" } });
@@ -307,7 +328,9 @@ export async function executeWriteback(deps: WritebackDeps, args: {
     }
 
     await deps.repo.updateActionLedger({ id: idempotencyKey, tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, actionType: normalized.actionType, normalizedPayload: normalized.payload as Record<string, unknown>, status: "failed", error: { message: safeErrorMessage(err) }, lastVerifiedAt: nowIso });
-    await deps.repo.markConversationHandedOver({ conversationId: conversation.id, tenantKey: conversation.tenantKey, reason: "writeback_failed" });
+    if (normalized.actionType !== "opt_out") {
+      await deps.repo.markConversationHandedOver({ conversationId: conversation.id, tenantKey: conversation.tenantKey, reason: "writeback_failed" });
+    }
     await deps.repo.cancelReminder(conversation.id);
     await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "tms_call", detail: { action: normalized.actionType, idempotencyKey, outcome: "failed" } });
     await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "writeback_result", detail: { action: normalized.actionType, status: "failed" } });
@@ -336,6 +359,28 @@ function safeErrorMessage(err: unknown): string {
   return "error";
 }
 
+async function finalizeClosed(
+  deps: WritebackDeps,
+  conversation: ConversationRecord,
+  normalized: Normalized,
+  at: string,
+): Promise<void> {
+  if (normalized.actionType === "opt_out") {
+    await deps.repo.markConversationOptedOut({
+      conversationId: conversation.id,
+      tenantKey: conversation.tenantKey,
+      at,
+      source: "stop",
+    });
+  } else {
+    await deps.repo.markConversationResolved({
+      conversationId: conversation.id,
+      tenantKey: conversation.tenantKey,
+      resolvedAt: at,
+    });
+  }
+}
+
 export function isTerminalConversationStatus(status: string): boolean {
-  return status === "resolved" || status === "closed" || status === "handed_over";
+  return status === "resolved" || status === "closed" || status === "handed_over" || status === "opted_out";
 }

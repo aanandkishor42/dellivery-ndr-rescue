@@ -96,7 +96,9 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
           : body?.ndr_id
             ? [body as TmsNdrItem]
             : [];
-    const result = await ingestNdrItems(repo, tenantApiKey, items, "webhook");
+    const result = await ingestNdrItems(repo, tenantApiKey, items, "webhook", {
+      optOutHashSecret: env.OPT_OUT_HASH_SECRET,
+    });
     return reply.code(200).send({ ok: true, ...result });
   });
 
@@ -121,6 +123,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
         repo,
         tmsRegistry,
         tenantApiKey: env.NDR_POLL_TENANT_API_KEY,
+        optOutHashSecret: env.OPT_OUT_HASH_SECRET,
         intervalMs: env.NDR_POLL_INTERVAL_SECONDS * 1000,
         now: options.now,
         logger: { info: (obj, msg) => app.log.info(obj as object, msg), error: (obj, msg) => app.log.error(obj as object, msg) },

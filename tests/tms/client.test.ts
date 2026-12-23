@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { TmsClient } from "../../src/tms/client.js";
 import { TokenBucketRateLimiter } from "../../src/tms/rateLimiter.js";
 import { FakeTmsServer } from "../helpers/fakeTms.js";
+import { addDays, isSunday, istDateString } from "../../src/lib/time.js";
 
 function makeLimiter() {
   return new TokenBucketRateLimiter({ maxPerMinute: 1000 }); // fast tests
@@ -28,7 +29,8 @@ describe("TmsClient", () => {
       sleep: async () => {},
     });
 
-    await expect(client.reattempt("A1", { date: "2026-12-23", slot: "morning" }, "")).rejects.toThrow(
+    const date = [0, 1, 2, 3].map((d) => addDays(istDateString(), d)!).find((d) => !isSunday(d))!;
+    await expect(client.reattempt("A1", { date, slot: "morning" }, "")).rejects.toThrow(
       /Idempotency-Key/i,
     );
     expect(fake.appliedWrites.length).toBe(0);

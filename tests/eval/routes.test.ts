@@ -16,6 +16,7 @@ function testEnv(evalEnabled = true) {
   return loadEnv({
     DATABASE_URL: "postgresql://user:password@localhost:5432/ndr_rescue",
     TMS_KEY_ENCRYPTION_SECRET: TEST_ENCRYPTION_SECRET,
+    OPT_OUT_HASH_SECRET: "test-only-opt-out-hash-secret-32chars",
     EVAL_HOOKS_ENABLED: String(evalEnabled),
     LOG_LEVEL: "error",
   });

@@ -26,6 +26,11 @@ export function startReminderWorker(deps: ReminderWorkerDeps): { stop: () => Pro
       // claim was in flight; otherwise claimed reminders are silently dropped.
       for (const r of due) {
         try {
+          // Defense in depth: opt-out may have arrived after claim but before send.
+          if (r.customerHash && (await deps.repo.isOptedOut(r.tenantKey, r.customerHash))) {
+            await deps.repo.cancelReminder(r.conversationId);
+            continue;
+          }
           const lang = normalizeLanguage(r.language ?? "en");
           const text = getReminderTemplate(lang);
           await deps.repo.appendMessage({

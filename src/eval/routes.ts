@@ -19,6 +19,7 @@ import {
 import { TEMPLATES, type AddressField } from "../agent/templates.js";
 import { tmsPincodeChecker } from "../agent/validators.js";
 import { maskForPrompt } from "../lib/piiPrompt.js";
+import { customerHashFromNdrItem } from "../lib/optOut.js";
 import { emptyUsage } from "../llm/types.js";
 import { executeWriteback, isTerminalConversationStatus, alreadyHandledReply } from "../writeback/execute.js";
 
@@ -37,6 +38,7 @@ type EvalDeps = {
   env: {
     EVAL_HOOKS_ENABLED: boolean;
     TMS_KEY_ENCRYPTION_SECRET: string;
+    OPT_OUT_HASH_SECRET: string;
     REMINDER_DELAY_MINUTES_DEFAULT: number;
     REMINDER_DELAY_SECONDS_OVERRIDE?: number;
   };
@@ -160,6 +162,60 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
 
     const reasonCode = ndr.reason_code;
     const preferredLang = ndr.customer?.preferred_language ?? null;
+    const customerHash = customerHashFromNdrItem(ndr, deps.env.OPT_OUT_HASH_SECRET);
+
+    // A shipment whose TMS record has opted_out=true, or a customer in the durable
+    // opt-out registry, must never receive an opening message.
+    try {
+      const tms = deps.tmsRegistry.forApiKey(apiKey);
+      const shipment = await tms.getShipment(ndr.awb ?? awb);
+      if (shipment.opted_out === true || (ndr as { opted_out?: boolean }).opted_out === true) {
+        if (customerHash) {
+          await deps.repo.registerOptOut({
+            tenantKey,
+            customerHash,
+            awb: ndr.awb ?? awb,
+            sourceConversationId: null,
+            source: "tms_opted_out",
+          });
+        }
+      }
+    } catch {
+      // If shipment read is unavailable, still consult the durable registry below.
+    }
+
+    const optedOut = Boolean(customerHash)
+      ? await deps.repo.isOptedOut(tenantKey, customerHash!)
+      : (ndr as { opted_out?: boolean }).opted_out === true;
+
+    if (optedOut) {
+      try {
+        const now = deps.now?.() ?? new Date();
+        const conv = await deps.repo.createConversation({
+          tenantKey,
+          tmsKeyEncrypted,
+          awb: ndr.awb ?? awb,
+          ndrId: ndr.ndr_id ?? null,
+          brand: ndr.brand ?? null,
+          reasonCode,
+          language: null,
+          customerHash,
+          existingAddress: ndr.address,
+          openingText: "",
+        });
+        await deps.repo.markConversationOptedOut({
+          conversationId: conv.id,
+          tenantKey,
+          at: now.toISOString(),
+          source: "registry",
+        });
+        await deps.repo.cancelReminder(conv.id);
+        return reply.code(200).send({ conversation_id: conv.id, messages: [] });
+      } catch {
+        return errorJson(reply, 500, "INTERNAL", "Could not create conversation");
+      }
+    }
+
     const opening = getOpeningMessage({
       reasonCode,
       preferredLanguage: preferredLang,
@@ -176,6 +232,7 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
         brand: ndr.brand ?? null,
         reasonCode,
         language: opening.language,
+        customerHash,
         existingAddress: ndr.address,
         openingText: opening.text,
         openingLanguage: opening.language,
@@ -235,6 +292,21 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
           return errorJson(reply, 404, "CONVERSATION_NOT_FOUND", "Conversation not found");
         }
 
+        // Durable opt-out: no agent reply whatsoever after STOP.
+        if (conv.status === "opted_out" || (await deps.repo.isOptedOut(conv.tenantKey, conv.customerHash ?? ""))) {
+          try {
+            await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
+            await deps.repo.markConversationOptedOut({
+              conversationId: id,
+              tenantKey: conv.tenantKey,
+              at: (deps.now?.() ?? new Date()).toISOString(),
+              source: "registry",
+            });
+            await deps.repo.cancelReminder(id);
+          } catch { /* still return no messages */ }
+          return reply.code(200).send({ messages: [] });
+        }
+
         const language = normalizeLanguage(conv.language);
 
         // Closed/resolved/handed-over conversations: polite reply, no LLM, no second write.
@@ -262,6 +334,13 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
         if (state.phase === "ready_to_write" || state.optedOut || state.handedOver || state.phase === "closed_opted_out" || state.phase === "closed_abuse" || state.phase === "handed_over") {
           // Allow ready_to_write to fall through only if not already resolved/handed_over by status; status check above covers that.
           if (state.handedOver || state.optedOut || state.phase === "closed_opted_out" || state.phase === "closed_abuse" || state.phase === "handed_over") {
+            if (state.optedOut || state.phase === "closed_opted_out") {
+              try {
+                await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
+                await deps.repo.cancelReminder(id);
+              } catch { /* ignore */ }
+              return reply.code(200).send({ messages: [] });
+            }
             const replyText = alreadyHandledReply(language);
             try {
               await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
@@ -337,6 +416,7 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
                 repo: deps.repo,
                 tmsRegistry: deps.tmsRegistry,
                 encryptionSecret: deps.env.TMS_KEY_ENCRYPTION_SECRET,
+                optOutHashSecret: deps.env.OPT_OUT_HASH_SECRET,
                 now: () => deps.now?.() ?? new Date(),
               },
               {

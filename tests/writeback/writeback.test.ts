@@ -15,6 +15,7 @@ function testEnv() {
   return loadEnv({
     DATABASE_URL: "postgresql://user:password@localhost:5432/ndr_rescue",
     TMS_KEY_ENCRYPTION_SECRET: TEST_ENCRYPTION_SECRET,
+    OPT_OUT_HASH_SECRET: "test-only-opt-out-hash-secret-32chars",
     EVAL_HOOKS_ENABLED: "true",
     LOG_LEVEL: "error",
     REMINDER_DELAY_SECONDS_OVERRIDE: "3600",
@@ -214,6 +215,6 @@ describe("P4 writeback", () => {
     expect(posts.some((c) => c.url.includes("/opt-out"))).toBe(true);
     expect(posts.some((c) => c.url.includes("/rto"))).toBe(false);
     const conv = await repo.getConversation(convId);
-    expect(conv?.status === "resolved" || conv?.status === "closed").toBe(true);
+    expect(conv?.status === "opted_out" || conv?.status === "resolved" || conv?.status === "closed").toBe(true);
   });
 });
