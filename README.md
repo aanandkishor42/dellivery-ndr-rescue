@@ -56,7 +56,30 @@ Reads `GET /v1/ndr?awb=...` from TMS using the request's `tms_api_key`, creates 
 Body: `{"text": "..."}`  
 Response: `{"messages": [{"text": "..."}]}`
 
-Runs one turn of the P3 conversation agent and returns a safe reply in the customer's language/script. Code (not the LLM) owns the state machine and validates dates/slots/pincodes before asking the customer to confirm; only after confirmation does the state become `ready_to_write`. City and existing address default from the shipment's NDR record on file, and the agent asks only for genuinely missing/invalid address fields, once each, then hands over rather than repeating a question. A rejected pincode allows up to two further correction attempts (persisted as `pincode_retries`) before any handover. No TMS writes yet (P4). Persists agent state, extracted fields, `asked_for`, and per-turn model name/token usage.
+Runs one turn of the P3 conversation agent and returns a safe reply in the customer's language/script. Code (not the LLM) owns the state machine and validates dates/slots/pincodes before asking the customer to confirm; only after confirmation does the state become `ready_to_write`. City and existing address default from the shipment's NDR record on file, and the agent asks only for genuinely missing/invalid address fields, once each, then hands over rather than repeating a question. A rejected pincode allows up to two further correction attempts (persisted as `pincode_retries`) before any handover. Persists agent state, extracted fields, `asked_for`, and per-turn model name/token usage.
+
+## P4 (safe write-backs, timeline, one reminder)
+
+P4 turns `ready_to_write` outcomes (and opt-out) into safe, idempotent TMS write-backs.
+
+- **Actions ledger** (`actions_ledger`, extended by `migrations/006_p4_writeback.sql`): one row per logical action per conversation (`conversation_id`, `action_type`) with a deterministic idempotency key derived from `(conversation_id, action_type, normalised payload)`, status (`pending|succeeded|failed|unknown`), masked TMS response summary, and timestamps. The row is inserted **before** calling TMS. A second request for the same action type is answered from the ledger and never sent to TMS again (ledger prevents double reschedules even if a different key/payload would reschedule on TMS).
+- **Write-backs** (only from `ready_to_write` / opt-out): reattempt -> `POST /v1/shipments/{awb}/reattempt {date,slot,note}`; address -> `POST /address {line1,landmark,city,pincode}`; prepaid -> `POST /payment-mode {mode:"prepaid"}` (reply includes TMS `payment_link`, factual); RTO -> `POST /rto {reason}` (fixed enum); opt-out -> `POST /opt-out` ONLY (never RTO). Reattempt date is re-validated in IST at write time (today..+3, not Sunday). Every write sends `Idempotency-Key` and uses the conversation's decrypted TMS key only inside the TMS call path.
+- **Ambiguity handling**: on timeout/5xx/lost response, do read-after-write verification (`GET /v1/shipments/{awb}`) before any retry decision. Ledger becomes `succeeded`, `failed`, or `unknown`. If still unknown, the customer is told honestly the request is noted and the team will confirm; the conversation is flagged for human takeover; no success is claimed.
+- **Closed/resolved**: after a successful write the conversation is marked `resolved` (terminal). Later messages get a polite "already handled" reply and never trigger a second write. Per-conversation in-process lock/queue prevents concurrent double writes; ledger + DB state keep restarts safe.
+- **Timeline** (`event_timeline`): append-only per-shipment events (`ndr_received`, `conversation_started`, `customer_message`, `agent_message`, `state_transition`, `tms_call` masked, `writeback_result`, `takeover`, `reminder_sent`, `closure`). No plaintext PII or keys.
+- **One reminder**: if the customer has not replied after a configurable delay (default 30 minutes; per-brand config; `REMINDER_DELAY_SECONDS_OVERRIDE` for tests), send exactly one reminder in the customer's language, persisted in `reminders` (`FOR UPDATE SKIP LOCKED` worker). After the reminder, no further messages and the case is marked for ops follow-up. Eval endpoints never wait for a reminder.
+- **NDR ingestion**: optional polling job using `NDR_POLL_TENANT_API_KEY` (env) plus `POST /api/ndr/webhook` for `ndr.created`; both deduped by NDR event id. Webhook returns 503 when ingestion key is not configured.
+
+### P4 local run / verification (Windows PowerShell)
+
+```powershell
+npm test
+npm run build
+# optional chaos proof (no DB, no .env secrets, no GEMINI_API_KEY needed)
+npx tsx scripts/chaos.ts
+```
+
+`scripts/chaos.ts` runs concurrent write attempts against the fake TMS with random 500s/429s and dropped-after-success responses and proves no shipment gets two reschedules.
 
 To replay the labelled sample set against the live LLM (run this yourself; it spends quota):
 ```powershell

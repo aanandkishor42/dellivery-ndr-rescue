@@ -174,4 +174,32 @@ Running log of what AI generated and what I (developer) reviewed/changed. (Per A
 
 **Notes:**
 - No real `.env` was read, printed, created, or edited by AI. No per-sample ID special cases; all fixes are root-cause.
-- P4 (TMS write-backs) was not started.
+
+## P3 pincode follow-up (2026-12-23)
+
+**AI-generated:**
+- `src/agent/stateMachine.ts`: added `pincodeRetries` with `MAX_PINCODE_RETRIES=2`; rejected pincode re-asks (allows >=1 more attempt) and hands over only after allowed attempts are exhausted; valid pincode resets counter.
+- `migrations/005_pincode_retries.sql` + `src/db/{repo,pgRepo,memoryRepo}.ts` + `src/eval/routes.ts`: persisted `pincode_retries`.
+- Regression tests in `tests/agent/stateMachine.test.ts` and `tests/eval/routes.test.ts`.
+
+**Human-reviewed/changed:**
+- User requested the 11 rejected-pincode sample IDs and a live replay verdict (`--id --verbose`) before fix confirmation.
+
+## P4 safe write-backs, timeline, one reminder (2026-12-23)
+
+**AI-generated:**
+- `migrations/006_p4_writeback.sql`: extends `actions_ledger` (`normalized_payload`, `last_verified_at`, unique logical-action index, status index), adds reminder-due index, conversation `resolved_at`, and conversation_state writeback fields.
+- `src/db/{repo,memoryRepo,pgRepo}.ts`: P4 repo methods for timeline append/list, action ledger get/insert-pending/update (logical-action uniqueness), conversation resolve/handover, reminder schedule/cancel/claim (`FOR UPDATE SKIP LOCKED` in PG) / mark sent, NDR ingest dedupe; `saveAgentTurn` preserves resolved/closed status.
+- `src/writeback/execute.ts`: deterministic idempotency key `(conversation_id, action_type, normalised payload)`; ledger insert-before-TMS; TMS action mapping (reattempt/address/prepaid/rto/opt-out-only); reattempt IST revalidation at write time; read-after-write verification on timeout/5xx/lost response; unknown => honest reply + takeover (no success claim); existing succeeded ledger row answered from ledger (no resend).
+- `src/eval/routes.ts`: per-conversation in-process lock/queue; terminal conversations return polite already-handled reply (no second write); timeline events recorded (masked); writeback executed for `ready_to_write`/opt-out; reminder scheduled/rescheduled/cancelled; eval never waits for reminder.
+- `src/reminders/{worker,templates}.ts`: background poller sends exactly one localized reminder, records `reminder_sent`, marks ops follow-up.
+- `src/ingestion/ndr.ts` + `src/app.ts` + `src/server.ts`: optional NDR poller (env tenant key) and `POST /api/ndr/webhook` for `ndr.created`, both deduped by NDR event id; webhook returns 503 when not configured.
+- `scripts/chaos.ts`: concurrent chaos against fake TMS (500/429/drop-after-success) proving no double reschedule.
+- Tests: `tests/writeback/writeback.test.ts` (ledger idempotency, ambiguity+verification, unknown+takeover, closed no-second-write, opt-out never RTO), `tests/reminders/reminder.test.ts`, `tests/writeback/ingestion.test.ts`; updated route test for P4 writeback behavior.
+- Docs: `README.md`, `ARCHITECTURE.md`, `.env.example`.
+
+**Human-reviewed/changed:**
+- User should review migration 006 on real Postgres and run `npm run migrate` in their environment (AI did not run DB migrations).
+
+**Notes:**
+- No `.env` read/printed. No replay or GEMINI_API_KEY calls run. No P5 started.

@@ -126,6 +126,28 @@ Every `POST /api/eval/conversations` creates a **fresh** conversation (new UUID)
 - TMS client (P1): per-API-key token bucket (`TMS_RATE_LIMIT_PER_MIN`), retry only 5xx/timeout/429
   honoring `Retry-After`, mandatory `Idempotency-Key` on writes, read-after-write verification on ambiguous write failures.
 
+## P4 (safe write-backs, timeline, one reminder)
+
+- **Ledger-first writes** (`src/writeback/execute.ts`): `ready_to_write` (and opt-out) outcomes are executed through a
+  logical-action ledger (`actions_ledger`, migration `006_p4_writeback.sql`). The row is inserted as `pending` **before**
+  the TMS call. Idempotency key is deterministic from `(conversation_id, action_type, normalised payload)` and stored as
+  the row id; a unique index on `(conversation_id, action_type)` ensures one logical action row per conversation/action.
+  A non-succeeded existing row is never re-sent blindly; it is read-after-write verified first. This prevents double
+  reschedules even when a different TMS key/payload would create a new TMS-side reservation.
+- **TMS calls**: reattempt/address/payment-mode/rto/opt-out map 1:1 to TMS endpoints. Reattempt date is re-validated in
+  IST at write time. The decrypted TMS key is loaded only inside the TMS call path. Opt-out calls `/opt-out` only.
+- **Ambiguity**: timeout/5xx/lost response => read-after-write verification (`GET /shipment`); ledger becomes
+  `succeeded|failed|unknown`. Unknown means honest "noted, team will confirm" reply + takeover flag, never success.
+- **Concurrency/restart safety**: per-conversation in-process lock in eval routes; ledger + DB status survive restart.
+  Resolved/handed-over/closed conversations return a polite already-handled reply and never write again.
+- **Timeline**: append-only `event_timeline` rows (masked details only; no plaintext PII/keys).
+- **Reminder**: one pending reminder per conversation, rescheduled on customer replies while awaiting, cancelled on
+  terminal outcomes. Background worker (`src/reminders/worker.ts`) polls due rows with `FOR UPDATE SKIP LOCKED`, sends
+  one localized reminder, records `reminder_sent`, then marks ops follow-up (`handed_over`) with no further messages.
+  Eval endpoints never wait for reminders.
+- **NDR ingestion**: optional poller (`src/ingestion/ndr.ts`) using env tenant API key + `POST /api/ndr/webhook`
+  (`ndr.created` payloads), both deduped by `(tenant_key, ndr_id)`.
+
 ## Trade-offs and next
 
 - Trade-off: storing encrypted credentials raises the importance of `TMS_KEY_ENCRYPTION_SECRET`
@@ -135,5 +157,7 @@ Every `POST /api/eval/conversations` creates a **fresh** conversation (new UUID)
   but unusual address formats or novel opt-out phrasing may still reach the LLM or need broader patterns; the replay
   harness uses a local pincode checker matching the TMS sandbox rule (6 digits, not `999999`) since sample rows carry
   no TMS key.
-- Next (not started): P4 will consume `ready_to_write` outcomes and use `loadConversationTmsKey` inside the TMS
-  write-back/reminder call path with mandatory idempotency keys and read-after-write verification.
+- P4 trade-offs: per-conversation locking is in-process (single Render instance) while the ledger/DB state provides
+  cross-restart safety; a multi-instance deployment would need DB advisory locks. Unknown write outcomes are
+  conservatively handed over (no retry resend) to avoid double-reschedule risk.
+- Next (not started): P5+ (UI/ops tooling/eval hardening as defined by AGENTS.md) — do not start without instruction.

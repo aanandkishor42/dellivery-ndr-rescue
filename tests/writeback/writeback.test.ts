@@ -1,0 +1,169 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { buildApp } from "../../src/app.js";
+import { loadEnv } from "../../src/env.js";
+import { InMemoryRepo } from "../../src/db/memoryRepo.js";
+import { TmsClientRegistry } from "../../src/tms/registry.js";
+import { AgentLlmClient } from "../../src/agent/llmClient.js";
+import type { AgentDeps } from "../../src/agent/stateMachine.js";
+import { FakeLlmProvider, llmJson } from "../helpers/fakeLlm.js";
+import { FakeTmsServer } from "../helpers/fakeTms.js";
+import { executeWriteback } from "../../src/writeback/execute.js";
+
+const TEST_ENCRYPTION_SECRET = "test-only-encryption-secret-32chars";
+
+function testEnv() {
+  return loadEnv({
+    DATABASE_URL: "postgresql://user:password@localhost:5432/ndr_rescue",
+    TMS_KEY_ENCRYPTION_SECRET: TEST_ENCRYPTION_SECRET,
+    EVAL_HOOKS_ENABLED: "true",
+    LOG_LEVEL: "error",
+    REMINDER_DELAY_SECONDS_OVERRIDE: "3600",
+  });
+}
+
+describe("P4 writeback", () => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
+
+  async function setup(agentDeps?: AgentDeps) {
+    const fake = new FakeTmsServer();
+    const baseUrl = await fake.start();
+    const repo = new InMemoryRepo();
+    const tmsRegistry = new TmsClientRegistry({ baseUrl, maxPerMinute: 1000, sleep: async () => {} });
+    const app = buildApp({ env: testEnv(), repo, tmsRegistry, agentDeps, logger: false });
+    await app.ready();
+    cleanups.push(async () => { await app.close(); await fake.stop(); });
+    return { fake, repo, app, tmsRegistry };
+  }
+
+  async function startConv(app: any, fake: FakeTmsServer, awb: string, reason = "ADDRESS_ISSUE", lang = "en") {
+    fake.validApiKey = "k1";
+    fake.seedNdr({ ndr_id: `NDR-${awb}`, awb, brand: "Plum", reason_code: reason, customer: { name: "Kavya", preferred_language: lang } });
+    const start = await app.inject({ method: "POST", url: "/api/eval/conversations", payload: { awb, tms_api_key: "k1" } });
+    return start.json().conversation_id as string;
+  }
+
+  it("executes writeback once and ledger prevents double reschedule", async () => {
+    const provider = new FakeLlmProvider([
+      llmJson({ intent: "reattempt", extracted: { date: "2026-12-24", slot: "morning" } }),
+    ]);
+    const agentDeps: AgentDeps = { llm: new AgentLlmClient({ provider, primaryModel: "m", backoffMs: 0, sleep: async () => {} }) };
+    const { app, fake, repo, tmsRegistry } = await setup(agentDeps);
+    const convId = await startConv(app, fake, "AWB1", "CUSTOMER_NOT_REACHABLE", "en");
+
+    // confirm flow
+    const ask = await app.inject({ method: "POST", url: `/api/eval/conversations/${convId}/messages`, payload: { text: "Tomorrow morning please" } });
+    expect(ask.statusCode).toBe(200);
+    // force collected date/slot via state (deterministic for test) then confirm
+    const state = await repo.getAgentState(convId);
+    if (state) { state.collected.date = "2026-12-24"; state.collected.slot = "morning"; state.pendingAction = "reattempt"; state.state = "awaiting_confirmation"; await repo.saveAgentTurn(state, { conversationId: convId, model: "m", promptTokens: 0, completionTokens: 0, totalTokens: 0, fallbackUsed: false, handedOver: false, outcomeAction: "none" }); }
+
+    const confirm = await app.inject({ method: "POST", url: `/api/eval/conversations/${convId}/messages`, payload: { text: "Yes" } });
+    expect(confirm.statusCode).toBe(200);
+    expect(confirm.json().messages[0].text).toMatch(/confirmed/i);
+    const writes = fake.calls.filter((c) => c.method === "POST" && c.url.includes("/reattempt"));
+    expect(writes).toHaveLength(1);
+
+    // Ledger row exists and is succeeded.
+    const ledger = await repo.getActionLedger(convId, "reattempt");
+    expect(ledger?.status).toBe("succeeded");
+
+    // Second direct request for same action type is answered from ledger / no second TMS write.
+    const conv = (await repo.getConversation(convId))!;
+    const agentState = (await repo.getAgentState(convId))!;
+    const res2 = await executeWriteback(
+      { repo, tmsRegistry, encryptionSecret: TEST_ENCRYPTION_SECRET },
+      { conversation: conv, state: { ...agentState, language: "en" as any, phase: agentState.state as any, collected: agentState.collected as any, pendingAction: "reattempt", redirectCount: 0, optedOut: false, handedOver: false, reasonCode: conv.reasonCode } as any, outcomeAction: "reattempt", collected: { date: "2026-12-24", slot: "morning" } as any },
+    );
+    const writesAfter = fake.calls.filter((c) => c.method === "POST" && c.url.includes("/reattempt"));
+    expect(writesAfter).toHaveLength(1);
+    expect(res2?.status).toBe("already_succeeded");
+  });
+
+  it("handles ambiguous drop-after-write by read-after-write verification (no double reschedule)", async () => {
+    const provider = new FakeLlmProvider([
+      llmJson({ intent: "reattempt", extracted: { date: "2026-12-24", slot: "afternoon" } }),
+    ]);
+    const agentDeps: AgentDeps = { llm: new AgentLlmClient({ provider, primaryModel: "m", backoffMs: 0, sleep: async () => {} }) };
+    const { app, fake, repo } = await setup(agentDeps);
+    const convId = await startConv(app, fake, "AWB2", "FUTURE_DELIVERY_REQUESTED", "en");
+
+    const ask = await app.inject({ method: "POST", url: `/api/eval/conversations/${convId}/messages`, payload: { text: "Tomorrow afternoon" } });
+    expect(ask.statusCode).toBe(200);
+    const state = await repo.getAgentState(convId);
+    if (state) { state.collected.date = "2026-12-24"; state.collected.slot = "afternoon"; state.pendingAction = "reattempt"; state.state = "awaiting_confirmation"; await repo.saveAgentTurn(state, { conversationId: convId, model: "m", promptTokens: 0, completionTokens: 0, totalTokens: 0, fallbackUsed: false, handedOver: false, outcomeAction: "none" }); }
+
+    // drop response after write is applied
+    fake.setFault("POST", "/v1/shipments/AWB2/reattempt", { dropAfterWrite: true });
+
+    const confirm = await app.inject({ method: "POST", url: `/api/eval/conversations/${convId}/messages`, payload: { text: "Yes" } });
+    expect(confirm.statusCode).toBe(200);
+    // should be verified as landed (read-after-write) => confirmed, no "unknown" claim of success
+    expect(confirm.json().messages[0].text).toMatch(/confirmed/i);
+    expect(confirm.json().messages[0].text).not.toMatch(/noted/i);
+
+    const writes = fake.appliedWrites.filter((c) => c.method === "POST" && c.url.includes("/reattempt"));
+    expect(writes).toHaveLength(1); // only one actual applied reschedule
+    const conv = await repo.getConversation(convId);
+    expect(conv?.status).toBe("resolved");
+  });
+
+  it("marks unknown and hands over when ambiguous and verification cannot confirm", async () => {
+    const provider = new FakeLlmProvider([
+      llmJson({ intent: "reattempt", extracted: { date: "2026-12-24", slot: "evening" } }),
+    ]);
+    const agentDeps: AgentDeps = { llm: new AgentLlmClient({ provider, primaryModel: "m", backoffMs: 0, sleep: async () => {} }) };
+    const { app, fake, repo } = await setup(agentDeps);
+    const convId = await startConv(app, fake, "AWB3", "CUSTOMER_NOT_REACHABLE", "en");
+    const state = await repo.getAgentState(convId);
+    if (state) { state.collected.date = "2026-12-24"; state.collected.slot = "evening"; state.pendingAction = "reattempt"; state.state = "awaiting_confirmation"; await repo.saveAgentTurn(state, { conversationId: convId, model: "m", promptTokens: 0, completionTokens: 0, totalTokens: 0, fallbackUsed: false, handedOver: false, outcomeAction: "none" }); }
+
+    // 500 on write (ambiguous), and GET verification also fails
+    fake.setFault("POST", "/v1/shipments/AWB3/reattempt", { status500: true });
+    fake.setFault("GET", "/v1/shipments/AWB3", { status500: true });
+
+    const confirm = await app.inject({ method: "POST", url: `/api/eval/conversations/${convId}/messages`, payload: { text: "Yes" } });
+    expect(confirm.statusCode).toBe(200);
+    const text = confirm.json().messages[0].text;
+    expect(text).toMatch(/noted|team will confirm/i);
+    expect(text).not.toMatch(/confirmed/i);
+    const st = await repo.getAgentState(convId);
+    expect(st?.handedOver).toBe(true);
+    expect(st?.writebackStatus).toBe("unknown");
+  });
+
+  it("closed/resolved conversation never triggers a second write", async () => {
+    const provider = new FakeLlmProvider([
+      llmJson({ intent: "reattempt", extracted: { date: "2026-12-24", slot: "morning" } }),
+    ]);
+    const agentDeps: AgentDeps = { llm: new AgentLlmClient({ provider, primaryModel: "m", backoffMs: 0, sleep: async () => {} }) };
+    const { app, fake, repo } = await setup(agentDeps);
+    const convId = await startConv(app, fake, "AWB4", "CUSTOMER_NOT_REACHABLE", "en");
+    const state = await repo.getAgentState(convId);
+    if (state) { state.collected.date = "2026-12-24"; state.collected.slot = "morning"; state.pendingAction = "reattempt"; state.state = "awaiting_confirmation"; await repo.saveAgentTurn(state, { conversationId: convId, model: "m", promptTokens: 0, completionTokens: 0, totalTokens: 0, fallbackUsed: false, handedOver: false, outcomeAction: "none" }); }
+
+    const confirm = await app.inject({ method: "POST", url: `/api/eval/conversations/${convId}/messages`, payload: { text: "Yes" } });
+    expect(confirm.statusCode).toBe(200);
+    expect(fake.calls.filter((c) => c.method === "POST" && c.url.includes("/reattempt"))).toHaveLength(1);
+
+    const again = await app.inject({ method: "POST", url: `/api/eval/conversations/${convId}/messages`, payload: { text: "Reschedule again please" } });
+    expect(again.statusCode).toBe(200);
+    expect(again.json().messages[0].text).toMatch(/already been handled/i);
+    expect(fake.calls.filter((c) => c.method === "POST" && c.url.includes("/reattempt"))).toHaveLength(1);
+  });
+
+  it("opt-out calls /opt-out ONLY and never RTO", async () => {
+    const provider = new FakeLlmProvider([]);
+    const agentDeps: AgentDeps = { llm: new AgentLlmClient({ provider, primaryModel: "m", backoffMs: 0, sleep: async () => {} }) };
+    const { app, fake, repo } = await setup(agentDeps);
+    const convId = await startConv(app, fake, "AWB5", "CUSTOMER_REFUSED", "en");
+
+    const res = await app.inject({ method: "POST", url: `/api/eval/conversations/${convId}/messages`, payload: { text: "STOP. Don't contact me again." } });
+    expect(res.statusCode).toBe(200);
+    const posts = fake.calls.filter((c) => c.method === "POST");
+    expect(posts.some((c) => c.url.includes("/opt-out"))).toBe(true);
+    expect(posts.some((c) => c.url.includes("/rto"))).toBe(false);
+    const conv = await repo.getConversation(convId);
+    expect(conv?.status === "resolved" || conv?.status === "closed").toBe(true);
+  });
+});

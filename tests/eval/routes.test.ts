@@ -233,7 +233,7 @@ describe("eval endpoints", () => {
     expect(fake.calls.some((c) => c.method === "POST")).toBe(false);
   });
 
-  it("seeds NDR city/address defaults and confirms an address update without asking for city", async () => {
+  it("seeds NDR city/address defaults and confirms an address update, then executes idempotent writeback (P4)", async () => {
     const provider = new FakeLlmProvider([
       llmJson({
         detected_language: "en",
@@ -294,12 +294,27 @@ describe("eval endpoints", () => {
       payload: { text: "Yes, correct" },
     });
     expect(second.statusCode).toBe(200);
-    expect(second.json().messages[0].text).toMatch(/Confirmed/);
+    expect(second.json().messages[0].text).toMatch(/confirmed/i);
     const afterSecond = await repo.getAgentState(conversation_id);
-    expect(afterSecond?.state).toBe("ready_to_write");
     expect(afterSecond?.outcomeAction).toBe("address_update");
+    expect(afterSecond?.writebackStatus).toBe("succeeded");
     expect(fake.calls.some((c) => c.method === "GET" && c.url === "/v1/pincodes/560038")).toBe(true);
-    expect(fake.calls.some((c) => c.method === "POST")).toBe(false);
+    // P4: one address write-back executed.
+    const addressWrites = fake.calls.filter((c) => c.method === "POST" && c.url === "/v1/shipments/A4/address");
+    expect(addressWrites).toHaveLength(1);
+    expect(addressWrites[0].idempotencyKey).toBeTruthy();
+    // Conversation resolved and later message does not trigger another write.
+    const conv = await repo.getConversation(conversation_id);
+    expect(conv?.status).toBe("resolved");
+    const third = await app.inject({
+      method: "POST",
+      url: `/api/eval/conversations/${conversation_id}/messages`,
+      payload: { text: "hello again" },
+    });
+    expect(third.statusCode).toBe(200);
+    expect(third.json().messages[0].text).toMatch(/already been handled/i);
+    const addressWritesAfter = fake.calls.filter((c) => c.method === "POST" && c.url === "/v1/shipments/A4/address");
+    expect(addressWritesAfter).toHaveLength(1);
   });
 
   it("persists askedFor so a genuinely missing field is asked only once", async () => {
