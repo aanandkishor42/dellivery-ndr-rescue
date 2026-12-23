@@ -12,6 +12,8 @@ import type {
   HealthChecker,
   MessageRecord,
   NdrIngestInput,
+  OptOutRecord,
+  RegisterOptOutInput,
   TimelineEventInput,
   UpsertActionLedgerInput,
 } from "./repo.js";
@@ -27,6 +29,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
   readonly actions = new Map<string, ActionLedgerRecord>();
   readonly reminders = new Map<string, { id: number; conversationId: string; tenantKey: string; awb: string; dueAt: string; status: "pending" | "claimed" | "sent" | "cancelled"; attempts: number; sentAt?: string | null }>();
   readonly ndrEvents = new Set<string>(); // tenantKey::ndrId
+  readonly optOuts = new Map<string, OptOutRecord>(); // tenantKey::customerHash
   private messageId = 1;
   private reminderId = 1;
   dbHealthy = true;
@@ -45,6 +48,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       brand: input.brand ?? null,
       reasonCode: input.reasonCode,
       language: input.language ?? null,
+      customerHash: input.customerHash ?? null,
       status: "awaiting_customer",
       createdAt: now,
       resolvedAt: null,
@@ -64,14 +68,16 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       optedOut: false,
       handedOver: false,
     });
-    this.messages.push({
-      id: this.messageId++,
-      conversationId: conv.id,
-      role: "agent",
-      text: input.openingText,
-      language: input.openingLanguage ?? input.language ?? null,
-      createdAt: now,
-    });
+    if (input.openingText) {
+      this.messages.push({
+        id: this.messageId++,
+        conversationId: conv.id,
+        role: "agent",
+        text: input.openingText,
+        language: input.openingLanguage ?? input.language ?? null,
+        createdAt: now,
+      });
+    }
     this.timeline.push({
       tenantKey: conv.tenantKey,
       conversationId: conv.id,
@@ -130,8 +136,8 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     this.agentTurns.push({ ...usage, outcomeAction: usage.outcomeAction ?? "none" });
     const conv = this.conversations.get(state.conversationId);
     if (conv) {
-      // Preserve terminal resolved/closed statuses set by writeback/reminder flows.
-      if (conv.status !== "resolved" && conv.status !== "closed") {
+      // Preserve terminal resolved/closed/opted_out statuses set by writeback/reminder flows.
+      if (conv.status !== "resolved" && conv.status !== "closed" && conv.status !== "opted_out") {
         conv.status = state.optedOut || state.state === "closed_abuse"
           ? "closed"
           : state.handedOver
@@ -243,6 +249,54 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     }
   }
 
+  async isOptedOut(tenantKey: string, customerHash: string): Promise<boolean> {
+    if (!customerHash) return false;
+    return this.optOuts.has(`${tenantKey}::${customerHash}`);
+  }
+
+  async registerOptOut(input: RegisterOptOutInput): Promise<OptOutRecord> {
+    const key = `${input.tenantKey}::${input.customerHash}`;
+    const existing = this.optOuts.get(key);
+    if (existing) return existing;
+    const record: OptOutRecord = {
+      tenantKey: input.tenantKey,
+      customerHash: input.customerHash,
+      awb: input.awb ?? null,
+      sourceConversationId: input.sourceConversationId ?? null,
+      source: input.source ?? "customer_message",
+      createdAt: new Date().toISOString(),
+    };
+    this.optOuts.set(key, record);
+    // Cancel all pending/claimed reminders for this customer in this tenant.
+    for (const conv of this.conversations.values()) {
+      if (conv.tenantKey === input.tenantKey && conv.customerHash === input.customerHash) {
+        await this.cancelReminder(conv.id);
+      }
+    }
+    return record;
+  }
+
+  async markConversationOptedOut(input: { conversationId: string; tenantKey: string; at: string; source?: string }): Promise<void> {
+    const conv = this.conversations.get(input.conversationId);
+    if (!conv || conv.tenantKey !== input.tenantKey) return;
+    conv.status = "opted_out";
+    conv.resolvedAt = input.at;
+    await this.cancelReminder(conv.id);
+    const state = this.agentStates.get(input.conversationId);
+    if (state) {
+      state.optedOut = true;
+      state.handedOver = false;
+      state.state = "closed_opted_out";
+    }
+    await this.appendTimelineEvent({
+      tenantKey: conv.tenantKey,
+      conversationId: conv.id,
+      awb: conv.awb,
+      eventType: "opt_out",
+      detail: { source: input.source ?? "stop" },
+    });
+  }
+
   async markConversationOpsFollowup(input: { conversationId: string; tenantKey: string; reason: string }): Promise<void> {
     const conv = this.conversations.get(input.conversationId);
     if (!conv || conv.tenantKey !== input.tenantKey) return;
@@ -288,8 +342,18 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       r.attempts += 1;
       const conv = this.conversations.get(r.conversationId);
       const state = this.agentStates.get(r.conversationId);
-      // skip if conversation is already closed/resolved/handed_over/ops_followup
-      if (!conv || conv.status === "resolved" || conv.status === "closed" || conv.status === "handed_over" || conv.status === "ops_followup") {
+      // skip if conversation is already closed/resolved/handed_over/ops_followup/opted_out,
+      // or if the customer has a durable opt-out in this tenant.
+      if (
+        !conv ||
+        conv.status === "resolved" ||
+        conv.status === "closed" ||
+        conv.status === "handed_over" ||
+        conv.status === "ops_followup" ||
+        conv.status === "opted_out" ||
+        state?.optedOut ||
+        (await this.isOptedOut(r.tenantKey, conv.customerHash ?? ""))
+      ) {
         r.status = "cancelled";
         continue;
       }
@@ -305,6 +369,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
         attempts: r.attempts,
         language: state?.language ?? conv.language ?? "en",
         brand: conv.brand ?? null,
+        customerHash: conv.customerHash ?? null,
       });
     }
     return out;

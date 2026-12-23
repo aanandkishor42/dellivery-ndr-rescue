@@ -9,6 +9,8 @@ import type {
   CreateConversationInput,
   HealthChecker,
   MessageRecord,
+  OptOutRecord,
+  RegisterOptOutInput,
 } from "./repo.js";
 import { seedCollectedFromAddress } from "./repo.js";
 
@@ -51,9 +53,9 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       await client.query("BEGIN");
       const convRes = await client.query(
         `INSERT INTO conversations
-          (id, tenant_key, tms_key_encrypted, awb, ndr_id, brand, reason_code, language, status, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'awaiting_customer',$9,$9)
-         RETURNING id, tenant_key, awb, ndr_id, brand, reason_code, language, status, created_at`,
+          (id, tenant_key, tms_key_encrypted, awb, ndr_id, brand, reason_code, language, customer_hash, status, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'awaiting_customer',$10,$10)
+         RETURNING id, tenant_key, awb, ndr_id, brand, reason_code, language, customer_hash, status, created_at`,
         [
           id,
           input.tenantKey,
@@ -63,6 +65,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
           input.brand ?? null,
           input.reasonCode,
           input.language ?? null,
+          input.customerHash ?? null,
           now,
         ],
       );
@@ -81,11 +84,13 @@ export class PgRepo implements ConversationRepo, HealthChecker {
         ],
       );
 
-      await client.query(
-        `INSERT INTO messages (conversation_id, role, text, language, metadata, created_at)
-         VALUES ($1, 'agent', $2, $3, $4, $5)`,
-        [id, input.openingText, input.openingLanguage ?? input.language ?? null, JSON.stringify({ kind: "opening" }), now],
-      );
+      if (input.openingText) {
+        await client.query(
+          `INSERT INTO messages (conversation_id, role, text, language, metadata, created_at)
+           VALUES ($1, 'agent', $2, $3, $4, $5)`,
+          [id, input.openingText, input.openingLanguage ?? input.language ?? null, JSON.stringify({ kind: "opening" }), now],
+        );
+      }
 
       await client.query(
         `INSERT INTO event_timeline (tenant_key, conversation_id, awb, event_type, detail, created_at)
@@ -106,12 +111,12 @@ export class PgRepo implements ConversationRepo, HealthChecker {
   async getConversation(id: string, tenantKey?: string): Promise<ConversationRecord | null> {
     const res = tenantKey
       ? await this.pool.query(
-          `SELECT id, tenant_key, awb, ndr_id, brand, reason_code, language, status, created_at, resolved_at
+          `SELECT id, tenant_key, awb, ndr_id, brand, reason_code, language, customer_hash, status, created_at, resolved_at
            FROM conversations WHERE id = $1 AND tenant_key = $2`,
           [id, tenantKey],
         )
       : await this.pool.query(
-          `SELECT id, tenant_key, awb, ndr_id, brand, reason_code, language, status, created_at, resolved_at
+          `SELECT id, tenant_key, awb, ndr_id, brand, reason_code, language, customer_hash, status, created_at, resolved_at
            FROM conversations WHERE id = $1`,
           [id],
         );
@@ -275,10 +280,10 @@ export class PgRepo implements ConversationRepo, HealthChecker {
         ],
       );
 
-      // Preserve terminal resolved/closed status set by writeback/reminder flows.
+      // Preserve terminal resolved/closed/opted_out status set by writeback/reminder flows.
       const current = await client.query(`SELECT status FROM conversations WHERE id = $1`, [state.conversationId]);
       const currentStatus = String(current.rows[0]?.status ?? "");
-      if (currentStatus !== "resolved" && currentStatus !== "closed") {
+      if (currentStatus !== "resolved" && currentStatus !== "closed" && currentStatus !== "opted_out") {
         const conversationStatus = state.optedOut || state.state === "closed_abuse"
           ? "closed"
           : state.handedOver
@@ -395,6 +400,74 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     await this.appendTimelineEvent({ tenantKey: input.tenantKey, conversationId: input.conversationId, awb: (await this.getConversation(input.conversationId, input.tenantKey))?.awb ?? '', eventType: 'takeover', detail: { reason: input.reason } });
   }
 
+  async isOptedOut(tenantKey: string, customerHash: string): Promise<boolean> {
+    if (!customerHash) return false;
+    const res = await this.pool.query(
+      `SELECT 1 FROM opt_outs WHERE tenant_key=$1 AND customer_hash=$2 LIMIT 1`,
+      [tenantKey, customerHash],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async registerOptOut(input: RegisterOptOutInput): Promise<OptOutRecord> {
+    const now = new Date().toISOString();
+    const res = await this.pool.query(
+      `INSERT INTO opt_outs (tenant_key, customer_hash, awb, source_conversation_id, source, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (tenant_key, customer_hash) DO NOTHING
+       RETURNING tenant_key, customer_hash, awb, source_conversation_id, source, created_at`,
+      [input.tenantKey, input.customerHash, input.awb ?? null, input.sourceConversationId ?? null, input.source ?? "customer_message", now],
+    );
+    const row = (res.rows[0] ?? (
+      await this.pool.query(
+        `SELECT tenant_key, customer_hash, awb, source_conversation_id, source, created_at
+         FROM opt_outs WHERE tenant_key=$1 AND customer_hash=$2`,
+        [input.tenantKey, input.customerHash],
+      )
+    ).rows[0]) as Record<string, unknown>;
+    // Cancel all pending/claimed reminders for this customer in this tenant.
+    await this.pool.query(
+      `UPDATE reminders SET status='cancelled'
+        WHERE status IN ('pending','claimed')
+          AND conversation_id IN (
+            SELECT id FROM conversations WHERE tenant_key=$1 AND customer_hash=$2
+          )`,
+      [input.tenantKey, input.customerHash],
+    );
+    return {
+      tenantKey: String(row.tenant_key),
+      customerHash: String(row.customer_hash),
+      awb: (row.awb as string | null) ?? null,
+      sourceConversationId: (row.source_conversation_id as string | null) ?? null,
+      source: String(row.source),
+      createdAt: new Date(String(row.created_at)).toISOString(),
+    };
+  }
+
+  async markConversationOptedOut(input: { conversationId: string; tenantKey: string; at: string; source?: string }): Promise<void> {
+    const conv = await this.getConversation(input.conversationId, input.tenantKey);
+    if (!conv) return;
+    await this.pool.query(
+      `UPDATE conversations
+          SET status='opted_out', resolved_at=COALESCE(resolved_at,$3), closed_at=COALESCE(closed_at,$3), updated_at=$3
+        WHERE id=$1 AND tenant_key=$2`,
+      [input.conversationId, input.tenantKey, input.at],
+    );
+    await this.pool.query(
+      `UPDATE conversation_state SET opted_out=true, handed_over=false, state='closed_opted_out', updated_at=$2
+        WHERE conversation_id=$1`,
+      [input.conversationId, input.at],
+    );
+    await this.cancelReminder(input.conversationId);
+    await this.appendTimelineEvent({
+      tenantKey: input.tenantKey,
+      conversationId: input.conversationId,
+      awb: conv.awb,
+      eventType: "opt_out",
+      detail: { source: input.source ?? "stop" },
+    });
+  }
+
   async markConversationOpsFollowup(input: { conversationId: string; tenantKey: string; reason: string }): Promise<void> {
     const now = new Date().toISOString();
     await this.pool.query(`UPDATE conversations SET status='ops_followup', updated_at=$3 WHERE id=$1 AND tenant_key=$2`, [input.conversationId, input.tenantKey, now]);
@@ -422,11 +495,17 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       await client.query('BEGIN');
       const res = await client.query(
         `SELECT r.id, r.conversation_id, r.tenant_key, r.awb, r.due_at, r.status, r.attempts,
-                c.language, c.brand, c.status AS conv_status
+                c.language, c.brand, c.customer_hash, c.status AS conv_status
          FROM reminders r
          JOIN conversations c ON c.id = r.conversation_id
+         LEFT JOIN conversation_state cs ON cs.conversation_id = c.id
          WHERE r.status='pending' AND r.due_at <= $1
-           AND c.status NOT IN ('resolved','closed','handed_over','ops_followup')
+           AND c.status NOT IN ('resolved','closed','handed_over','ops_followup','opted_out')
+           AND COALESCE(cs.opted_out, false) = false
+           AND NOT EXISTS (
+             SELECT 1 FROM opt_outs o
+              WHERE o.tenant_key = r.tenant_key AND o.customer_hash = c.customer_hash
+           )
          ORDER BY r.due_at ASC
          FOR UPDATE OF r SKIP LOCKED
          LIMIT $2`,
@@ -447,9 +526,24 @@ export class PgRepo implements ConversationRepo, HealthChecker {
           attempts: Number(row.attempts) + 1,
           language: row.language ?? 'en',
           brand: row.brand ?? null,
+          customerHash: (row.customer_hash as string | null) ?? null,
         });
       }
-      await client.query(`UPDATE reminders SET status='cancelled' WHERE status IN ('pending','claimed') AND due_at <= $1 AND conversation_id IN (SELECT id FROM conversations WHERE status IN ('resolved','closed','handed_over','ops_followup'))`, [nowIso]);
+      await client.query(
+        `UPDATE reminders SET status='cancelled'
+          WHERE status IN ('pending','claimed') AND due_at <= $1
+            AND (
+              conversation_id IN (
+                SELECT id FROM conversations WHERE status IN ('resolved','closed','handed_over','ops_followup','opted_out')
+              )
+              OR EXISTS (
+                SELECT 1 FROM conversations c
+                 JOIN opt_outs o ON o.tenant_key = c.tenant_key AND o.customer_hash = c.customer_hash
+                 WHERE c.id = reminders.conversation_id
+              )
+            )`,
+        [nowIso],
+      );
       await client.query('COMMIT');
       return out;
     } catch (e) {
@@ -466,12 +560,12 @@ export class PgRepo implements ConversationRepo, HealthChecker {
 
   async ingestNdrEvent(input: any): Promise<{ inserted: boolean }> {
     const res = await this.pool.query(
-      `INSERT INTO ndr_events (tenant_key, ndr_id, awb, brand, reason_code, attempted_at, payload, ingested_at, source)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+      `INSERT INTO ndr_events (tenant_key, ndr_id, awb, brand, reason_code, attempted_at, customer_hash, payload, ingested_at, source)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
        ON CONFLICT (tenant_key, ndr_id) DO NOTHING
        RETURNING id`,
       [input.tenantKey, input.ndrId, input.awb, input.brand ?? null, input.reasonCode, input.attemptedAt ?? null,
-       JSON.stringify(input.payload ?? {}), new Date().toISOString(), input.source],
+       input.customerHash ?? null, JSON.stringify(input.payload ?? {}), new Date().toISOString(), input.source],
     );
     if ((res.rowCount ?? 0) > 0) {
       await this.pool.query(
@@ -511,6 +605,7 @@ function mapConversation(row: Record<string, unknown>): ConversationRecord {
     brand: (row.brand as string | null) ?? null,
     reasonCode: String(row.reason_code),
     language: (row.language as string | null) ?? null,
+    customerHash: (row.customer_hash as string | null) ?? null,
     status: row.status as ConversationRecord["status"],
     createdAt: new Date(String(row.created_at)).toISOString(),
     resolvedAt: row.resolved_at ? new Date(String(row.resolved_at)).toISOString() : null,

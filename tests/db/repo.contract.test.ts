@@ -29,7 +29,7 @@ function defineRepoContract(
       if (cleanup) await cleanup();
     }, hookTimeout);
 
-    async function seed(awb: string) {
+    async function seed(awb: string, customerHash?: string) {
       return repo.createConversation({
         tenantKey: "tenant-1",
         tmsKeyEncrypted: "enc-test",
@@ -38,6 +38,7 @@ function defineRepoContract(
         reasonCode: "CUSTOMER_NOT_REACHABLE",
         brand: "Plum",
         language: "en",
+        customerHash: customerHash ?? `hash-${awb}`,
         openingText: "hi",
         openingLanguage: "en",
       });
@@ -191,6 +192,39 @@ function defineRepoContract(
       await repo.cancelReminder(conv2.id);
       const claimed2 = await repo.claimDueReminders(afterDue, 10);
       expect(claimed2.find((r) => r.conversationId === conv2.id)).toBeUndefined();
+    });
+
+    it("durable opt-out registry: tenant-scoped suppression, opt_out status/timeline and reminder cancellation", async () => {
+      const customerHash = "hmac-customer-opt-contract";
+      const a = await seed("AWB-OPT-A", customerHash);
+      const b = await seed("AWB-OPT-B", customerHash);
+      await repo.scheduleReminder({
+        conversationId: b.id, tenantKey: b.tenantKey, awb: b.awb,
+        dueAt: "2026-12-23T09:00:00.000Z",
+      });
+
+      expect(await repo.isOptedOut("tenant-1", customerHash)).toBe(false);
+      const reg = await repo.registerOptOut({
+        tenantKey: "tenant-1", customerHash, awb: a.awb,
+        sourceConversationId: a.id, source: "stop",
+      });
+      expect(reg).toMatchObject({ tenantKey: "tenant-1", customerHash, awb: a.awb, sourceConversationId: a.id, source: "stop" });
+      expect(await repo.isOptedOut("tenant-1", customerHash)).toBe(true);
+      expect(await repo.isOptedOut("other-tenant", customerHash)).toBe(false);
+      // Idempotent by (tenant_key, customer_hash).
+      const again = await repo.registerOptOut({ tenantKey: "tenant-1", customerHash, awb: "AWB-OTHER", source: "stop" });
+      expect(again.awb).toBe(a.awb);
+
+      await repo.markConversationOptedOut({
+        conversationId: a.id, tenantKey: a.tenantKey, at: "2026-12-23T10:00:00.000Z", source: "stop",
+      });
+      expect((await repo.getConversation(a.id, a.tenantKey))?.status).toBe("opted_out");
+      expect((await repo.getAgentState(a.id))?.optedOut).toBe(true);
+      expect((await repo.listTimeline(a.awb, a.tenantKey)).some((t) => t.eventType === "opt_out")).toBe(true);
+
+      // Reminder for another conversation of the same opted-out customer is skipped and cancelled.
+      const due = await repo.claimDueReminders("2026-12-23T11:00:00.000Z", 10);
+      expect(due.find((r) => r.conversationId === b.id)).toBeUndefined();
     });
 
     it("ingests NDR events idempotently by tenant+ndr id and records timeline", async () => {

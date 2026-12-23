@@ -20,6 +20,7 @@ UPDATE opt_outs SET customer_hash = customer_phone_hash
  WHERE customer_hash IS NULL AND customer_phone_hash IS NOT NULL;
 ALTER TABLE opt_outs ALTER COLUMN customer_hash SET NOT NULL;
 ALTER TABLE opt_outs DROP COLUMN IF EXISTS customer_phone_masked;
+ALTER TABLE opt_outs DROP CONSTRAINT IF EXISTS opt_outs_tenant_key_customer_phone_hash_key;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_opt_outs_tenant_customer_hash ON opt_outs (tenant_key, customer_hash);
 
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS customer_hash text;

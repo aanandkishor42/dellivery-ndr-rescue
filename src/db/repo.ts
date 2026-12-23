@@ -4,7 +4,8 @@ export type ConversationStatus =
   | "handed_over"
   | "closed"
   | "resolved"
-  | "ops_followup";
+  | "ops_followup"
+  | "opted_out";
 
 export type ConversationRecord = {
   id: string;
@@ -14,6 +15,7 @@ export type ConversationRecord = {
   brand?: string | null;
   reasonCode: string;
   language?: string | null;
+  customerHash?: string | null; // HMAC-SHA256 of normalised phone; never a raw phone
   status: ConversationStatus;
   createdAt: string;
   resolvedAt?: string | null;
@@ -43,6 +45,7 @@ export type CreateConversationInput = {
   brand?: string | null;
   reasonCode: string;
   language?: string | null;
+  customerHash?: string | null; // HMAC-SHA256 of normalised phone; never a raw phone
   existingAddress?: ExistingAddress | null; // NDR record on file; seeded into agent state
   openingText: string;
   openingLanguage?: string | null;
@@ -108,6 +111,11 @@ export interface ConversationRepo {
   getAgentState(conversationId: string): Promise<AgentStateRecord | null>;
   saveAgentTurn(state: AgentStateRecord, usage: AgentTurnUsageRecord): Promise<void>;
 
+  // P5: durable opt-out registry (keyed by HMAC of normalised phone; no raw phones)
+  isOptedOut(tenantKey: string, customerHash: string): Promise<boolean>;
+  registerOptOut(input: RegisterOptOutInput): Promise<OptOutRecord>;
+  markConversationOptedOut(input: { conversationId: string; tenantKey: string; at: string; source?: string }): Promise<void>;
+
   // P4: timeline / ledger / reminders / ingestion
   appendTimelineEvent(input: TimelineEventInput): Promise<void>;
   listTimeline(awb: string, tenantKey?: string): Promise<Array<{ eventType: string; detail: Record<string, unknown>; createdAt: string }>>;
@@ -144,7 +152,25 @@ export type TimelineEventType =
   | "writeback_result"
   | "takeover"
   | "reminder_sent"
+  | "opt_out"
   | "closure";
+
+export type RegisterOptOutInput = {
+  tenantKey: string;
+  customerHash: string;
+  awb?: string | null;
+  sourceConversationId?: string | null;
+  source?: string;
+};
+
+export type OptOutRecord = {
+  tenantKey: string;
+  customerHash: string;
+  awb: string | null;
+  sourceConversationId: string | null;
+  source: string;
+  createdAt: string;
+};
 
 export type TimelineEventInput = {
   tenantKey: string;
@@ -197,6 +223,7 @@ export type ReminderRecord = {
 export type DueReminder = ReminderRecord & {
   language?: string | null;
   brand?: string | null;
+  customerHash?: string | null;
 };
 
 export type NdrIngestInput = {
@@ -206,6 +233,7 @@ export type NdrIngestInput = {
   brand?: string | null;
   reasonCode: string;
   attemptedAt?: string | null;
-  payload: Record<string, unknown>; // raw TMS NDR payload (system record) - never log
+  customerHash?: string | null; // HMAC-SHA256 of normalised phone; never a raw phone
+  payload: Record<string, unknown>; // PII-sanitised TMS NDR payload (system record) - never log
   source: "poll" | "webhook";
 };
