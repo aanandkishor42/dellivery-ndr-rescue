@@ -41,15 +41,8 @@ export function startReminderWorker(deps: ReminderWorkerDeps): { stop: () => voi
             detail: { reminder_id: r.id },
           });
           await deps.repo.markReminderSent(r.id, (deps.now?.() ?? new Date()).toISOString());
-          await deps.repo.appendTimelineEvent({
-            tenantKey: r.tenantKey,
-            conversationId: r.conversationId,
-            awb: r.awb,
-            eventType: "takeover",
-            detail: { reason: "reminder_sent_ops_followup" },
-          });
-          // Mark case for ops follow-up; no further messages.
-          await deps.repo.markConversationHandedOver({
+          // Mark case for ops follow-up; customer may still reply and resume normal flow.
+          await deps.repo.markConversationOpsFollowup({
             conversationId: r.conversationId,
             tenantKey: r.tenantKey,
             reason: "reminder_sent_ops_followup",
