@@ -10,19 +10,21 @@ export type ReminderWorkerDeps = {
   logger?: { info: (obj: unknown, msg: string) => void; error: (obj: unknown, msg: string) => void };
 };
 
-export function startReminderWorker(deps: ReminderWorkerDeps): { stop: () => void } {
+export function startReminderWorker(deps: ReminderWorkerDeps): { stop: () => Promise<void> } {
   const intervalMs = deps.intervalMs ?? 30_000;
   const batchSize = deps.batchSize ?? 20;
   let stopped = false;
   let timer: NodeJS.Timeout | null = null;
+  let inFlight: Promise<void> | null = null;
 
   const tick = async () => {
     if (stopped) return;
     try {
       const nowIso = (deps.now?.() ?? new Date()).toISOString();
       const due = await deps.repo.claimDueReminders(nowIso, batchSize);
+      // Once rows are claimed they MUST be drained even if stop() was called while
+      // claim was in flight; otherwise claimed reminders are silently dropped.
       for (const r of due) {
-        if (stopped) return;
         try {
           const lang = normalizeLanguage(r.language ?? "en");
           const text = getReminderTemplate(lang);
@@ -59,14 +61,25 @@ export function startReminderWorker(deps: ReminderWorkerDeps): { stop: () => voi
     }
   };
 
-  timer = setInterval(() => { void tick(); }, intervalMs);
+  const runTick = () => {
+    if (inFlight) return; // avoid overlapping ticks
+    inFlight = tick().finally(() => {
+      inFlight = null;
+    });
+  };
+
+  timer = setInterval(() => {
+    void runTick();
+  }, intervalMs);
   // don't keep process alive just for reminders in tests
   (timer as unknown as { unref?: () => void }).unref?.();
 
   return {
-    stop: () => {
+    stop: async () => {
       stopped = true;
       if (timer) clearInterval(timer);
+      // Wait for any in-flight tick to finish draining claimed reminders.
+      if (inFlight) await inFlight;
     },
   };
 }

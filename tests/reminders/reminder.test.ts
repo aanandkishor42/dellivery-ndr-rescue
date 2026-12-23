@@ -37,7 +37,7 @@ describe("P4 reminders", () => {
 
     const w = startReminderWorker({ repo, intervalMs: 5, now: () => new Date("2026-12-23T10:00:00Z") });
     await new Promise((r) => setTimeout(r, 40));
-    w.stop();
+    await w.stop();
 
     const msgs = await repo.listMessages(conv.id);
     const reminders = msgs.filter((m) => m.role === "agent" && m.text.toLowerCase().includes("not heard back"));
@@ -50,7 +50,7 @@ describe("P4 reminders", () => {
     // No second reminder sent
     const w2 = startReminderWorker({ repo, intervalMs: 5, now: () => new Date("2026-12-23T10:01:00Z") });
     await new Promise((r) => setTimeout(r, 40));
-    w2.stop();
+    await w2.stop();
     const msgs2 = await repo.listMessages(conv.id);
     const reminders2 = msgs2.filter((m) => m.role === "agent" && m.text.toLowerCase().includes("not heard back"));
     expect(reminders2).toHaveLength(1);

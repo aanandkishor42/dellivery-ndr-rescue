@@ -25,7 +25,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
   readonly agentTurns: AgentTurnUsageRecord[] = [];
   readonly timeline: Array<{ tenantKey: string; conversationId: string | null; awb: string; eventType: string; detail: Record<string, unknown>; createdAt: string }> = [];
   readonly actions = new Map<string, ActionLedgerRecord>();
-  readonly reminders = new Map<string, { id: number; conversationId: string; tenantKey: string; awb: string; dueAt: string; status: "pending" | "sent" | "cancelled"; attempts: number; sentAt?: string | null }>();
+  readonly reminders = new Map<string, { id: number; conversationId: string; tenantKey: string; awb: string; dueAt: string; status: "pending" | "claimed" | "sent" | "cancelled"; attempts: number; sentAt?: string | null }>();
   readonly ndrEvents = new Set<string>(); // tenantKey::ndrId
   private messageId = 1;
   private reminderId = 1;
@@ -275,7 +275,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
 
   async cancelReminder(conversationId: string): Promise<void> {
     const r = this.reminders.get(conversationId);
-    if (r && r.status === "pending") r.status = "cancelled";
+    if (r && (r.status === "pending" || r.status === "claimed")) r.status = "cancelled";
   }
 
   async claimDueReminders(nowIso: string, limit: number): Promise<DueReminder[]> {
@@ -293,6 +293,8 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
         r.status = "cancelled";
         continue;
       }
+      // Mark claimed inside the claim so no other worker can claim/send the same reminder.
+      r.status = "claimed";
       out.push({
         id: r.id,
         conversationId: r.conversationId,

@@ -190,7 +190,7 @@ export type ReminderRecord = {
   tenantKey: string;
   awb: string;
   dueAt: string;
-  status: "pending" | "sent" | "cancelled";
+  status: "pending" | "claimed" | "sent" | "cancelled";
   attempts: number;
 };
 

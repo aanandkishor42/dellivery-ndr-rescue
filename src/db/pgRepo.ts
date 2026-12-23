@@ -413,7 +413,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
   }
 
   async cancelReminder(conversationId: string): Promise<void> {
-    await this.pool.query(`UPDATE reminders SET status='cancelled' WHERE conversation_id=$1 AND status='pending'`, [conversationId]);
+    await this.pool.query(`UPDATE reminders SET status='cancelled' WHERE conversation_id=$1 AND status IN ('pending','claimed')`, [conversationId]);
   }
 
   async claimDueReminders(nowIso: string, limit: number): Promise<any[]> {
@@ -434,20 +434,22 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       );
       const out = [];
       for (const row of res.rows as any[]) {
-        await client.query(`UPDATE reminders SET attempts = attempts + 1 WHERE id=$1`, [row.id]);
+        // Mark claimed in the SAME transaction as FOR UPDATE SKIP LOCKED, so once committed
+        // no other worker can claim/send this reminder (exactly one reminder).
+        await client.query(`UPDATE reminders SET status='claimed', attempts = attempts + 1 WHERE id=$1`, [row.id]);
         out.push({
           id: Number(row.id),
           conversationId: String(row.conversation_id),
           tenantKey: String(row.tenant_key),
           awb: String(row.awb),
           dueAt: new Date(String(row.due_at)).toISOString(),
-          status: row.status,
+          status: 'claimed',
           attempts: Number(row.attempts) + 1,
           language: row.language ?? 'en',
           brand: row.brand ?? null,
         });
       }
-      await client.query(`UPDATE reminders SET status='cancelled' WHERE status='pending' AND due_at <= $1 AND conversation_id IN (SELECT id FROM conversations WHERE status IN ('resolved','closed','handed_over','ops_followup'))`, [nowIso]);
+      await client.query(`UPDATE reminders SET status='cancelled' WHERE status IN ('pending','claimed') AND due_at <= $1 AND conversation_id IN (SELECT id FROM conversations WHERE status IN ('resolved','closed','handed_over','ops_followup'))`, [nowIso]);
       await client.query('COMMIT');
       return out;
     } catch (e) {
