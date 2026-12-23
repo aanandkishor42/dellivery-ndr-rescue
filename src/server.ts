@@ -4,7 +4,7 @@ import { loadEnv } from "./env.js";
 
 async function main(): Promise<void> {
   const env = loadEnv(process.env);
-  const app = buildApp({ env });
+  const app = buildApp({ env, startWorkers: true });
 
   try {
     await app.listen({ port: env.PORT, host: "0.0.0.0" });

@@ -20,6 +20,7 @@ import { TEMPLATES, type AddressField } from "../agent/templates.js";
 import { tmsPincodeChecker } from "../agent/validators.js";
 import { maskForPrompt } from "../lib/piiPrompt.js";
 import { emptyUsage } from "../llm/types.js";
+import { executeWriteback, isTerminalConversationStatus, alreadyHandledReply } from "../writeback/execute.js";
 
 const startSchema = z.object({
   awb: z.string().min(1).max(64),
@@ -33,8 +34,14 @@ const messageSchema = z.object({
 type EvalDeps = {
   tmsRegistry: TmsClientRegistry;
   repo: ConversationRepo & HealthChecker;
-  env: { EVAL_HOOKS_ENABLED: boolean; TMS_KEY_ENCRYPTION_SECRET: string };
+  env: {
+    EVAL_HOOKS_ENABLED: boolean;
+    TMS_KEY_ENCRYPTION_SECRET: string;
+    REMINDER_DELAY_MINUTES_DEFAULT: number;
+    REMINDER_DELAY_SECONDS_OVERRIDE?: number;
+  };
   agentDeps: AgentDeps;
+  now?: () => Date;
 };
 
 function errorJson(reply: FastifyReply, status: number, code: string, message: string) {
@@ -60,6 +67,52 @@ function stateFromRecord(
     optedOut: record.optedOut,
     handedOver: record.handedOver,
   };
+}
+
+// Per-conversation in-process lock/queue to prevent concurrent/out-of-order double writes.
+const conversationLocks = new Map<string, Promise<void>>();
+async function withConversationLock<T>(conversationId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = conversationLocks.get(conversationId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => current);
+  conversationLocks.set(conversationId, tail);
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (conversationLocks.get(conversationId) === tail) {
+      conversationLocks.delete(conversationId);
+    }
+  }
+}
+
+function reminderDueAtIso(env: EvalDeps["env"], now: Date): string {
+  const ms = env.REMINDER_DELAY_SECONDS_OVERRIDE
+    ? env.REMINDER_DELAY_SECONDS_OVERRIDE * 1000
+    : env.REMINDER_DELAY_MINUTES_DEFAULT * 60 * 1000;
+  return new Date(now.getTime() + ms).toISOString();
+}
+
+function shouldScheduleReminder(result: AgentTurnResult, convStatus: string): boolean {
+  if (isTerminalConversationStatus(convStatus)) return false;
+  if (result.state.handedOver || result.state.optedOut) return false;
+  if (result.outcome.status === "ready_to_write") return false;
+  if (result.outcome.action === "opt_out") return false;
+  return true;
+}
+
+function safeTimelineTextMasked(text: string, known: { line1?: string; landmark?: string; city?: string; pincode?: string }): string {
+  // Store only masked text in timeline; never plaintext PII.
+  return maskForPrompt(text, {
+    addressLine1: known.line1,
+    landmark: known.landmark,
+    city: known.city,
+    pincode: known.pincode,
+  }).text;
 }
 
 export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
@@ -98,7 +151,6 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
         }
         return errorJson(reply, 400, "TMS_BAD_REQUEST", "TMS rejected the request");
       }
-      // Timeouts/network errors / TmsAmbiguousWriteError (no writes in P2)
       return errorJson(reply, 502, "TMS_UNAVAILABLE", "TMS is unavailable");
     }
 
@@ -129,6 +181,29 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
         openingLanguage: opening.language,
       });
 
+      const now = deps.now?.() ?? new Date();
+      await deps.repo.appendTimelineEvent({
+        tenantKey,
+        conversationId: conv.id,
+        awb: conv.awb,
+        eventType: "conversation_started",
+        detail: { reason_code: reasonCode, language: opening.language, ndr_id: ndr.ndr_id ?? null },
+      });
+      await deps.repo.appendTimelineEvent({
+        tenantKey,
+        conversationId: conv.id,
+        awb: conv.awb,
+        eventType: "agent_message",
+        detail: { kind: "opening", language: opening.language },
+      });
+      // Schedule exactly-one reminder (eval endpoints never wait for it).
+      await deps.repo.scheduleReminder({
+        conversationId: conv.id,
+        tenantKey,
+        awb: conv.awb,
+        dueAt: reminderDueAtIso(deps.env, now),
+      });
+
       return reply.code(200).send({
         conversation_id: conv.id,
         messages: [{ text: opening.text }],
@@ -149,123 +224,217 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
       const { id } = request.params;
       const { text } = parsed.data;
 
-      let conv;
-      try {
-        conv = await deps.repo.getConversation(id);
-      } catch {
-        return errorJson(reply, 500, "INTERNAL", "Could not load conversation");
-      }
-      if (!conv) {
-        return errorJson(reply, 404, "CONVERSATION_NOT_FOUND", "Conversation not found");
-      }
-
-      const language = normalizeLanguage(conv.language);
-      let state: AgentState;
-      try {
-        state = stateFromRecord(await deps.repo.getAgentState(id), conv);
-      } catch {
-        return errorJson(reply, 500, "INTERNAL", "Could not load conversation state");
-      }
-
-      // Decrypt the conversation's TMS key only inside this TMS read path (pincode lookup).
-      const pincodeChecker = async (pincode: string) => {
+      return withConversationLock(id, async () => {
+        let conv;
         try {
-          const apiKey = await loadConversationTmsKey(
-            deps.repo,
-            id,
-            deps.env.TMS_KEY_ENCRYPTION_SECRET,
-          );
-          return await tmsPincodeChecker(deps.tmsRegistry.forApiKey(apiKey))(pincode);
+          conv = await deps.repo.getConversation(id);
         } catch {
-          return { valid: false, serviceable: false };
+          return errorJson(reply, 500, "INTERNAL", "Could not load conversation");
         }
-      };
+        if (!conv) {
+          return errorJson(reply, 404, "CONVERSATION_NOT_FOUND", "Conversation not found");
+        }
 
-      let result: AgentTurnResult;
-      try {
-        result = await runAgentTurn(deps.agentDeps, {
-          state,
-          customerText: text,
-          pincodeChecker,
-        });
-      } catch {
-        // Never crash a conversation on an agent failure; hand over to a human.
-        const safe = state;
-        safe.handedOver = true;
-        safe.phase = "handed_over";
-        result = {
-          replyText: TEMPLATES[language].humanTakeover,
-          state: safe,
-          outcome: { action: "hand_over", status: "closed", needsHumanTakeover: true },
-          modelUsed: null,
-          usage: emptyUsage(),
-          fallbackUsed: false,
-          diagnostics: {
-            maskedText: maskForPrompt(text, {
-              addressLine1: safe.collected.line1,
-              landmark: safe.collected.landmark,
-              city: safe.collected.city,
-              pincode: safe.collected.pincode,
-            }).text,
-            extracted: {},
-            validation: null,
-          },
+        const language = normalizeLanguage(conv.language);
+
+        // Closed/resolved/handed-over conversations: polite reply, no LLM, no second write.
+        if (isTerminalConversationStatus(conv.status)) {
+          const replyText = alreadyHandledReply(language);
+          try {
+            await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
+            await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "agent", text: replyText, language });
+            await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "customer_message", detail: { masked: safeTimelineTextMasked(text, {}) } });
+            await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "agent_message", detail: { kind: "already_handled" } });
+          } catch {
+            // still return polite reply
+          }
+          return reply.code(200).send({ messages: [{ text: replyText }] });
+        }
+
+        let state: AgentState;
+        try {
+          state = stateFromRecord(await deps.repo.getAgentState(id), conv);
+        } catch {
+          return errorJson(reply, 500, "INTERNAL", "Could not load conversation state");
+        }
+
+        // If state is terminal but conversation status wasn't (e.g. restart), be safe.
+        if (state.phase === "ready_to_write" || state.optedOut || state.handedOver || state.phase === "closed_opted_out" || state.phase === "closed_abuse" || state.phase === "handed_over") {
+          // Allow ready_to_write to fall through only if not already resolved/handed_over by status; status check above covers that.
+          if (state.handedOver || state.optedOut || state.phase === "closed_opted_out" || state.phase === "closed_abuse" || state.phase === "handed_over") {
+            const replyText = alreadyHandledReply(language);
+            try {
+              await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
+              await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "agent", text: replyText, language });
+            } catch { /* ignore */ }
+            return reply.code(200).send({ messages: [{ text: replyText }] });
+          }
+        }
+
+        // Decrypt the conversation's TMS key only inside this TMS read path (pincode lookup).
+        const pincodeChecker = async (pincode: string) => {
+          try {
+            const apiKey = await loadConversationTmsKey(
+              deps.repo,
+              id,
+              deps.env.TMS_KEY_ENCRYPTION_SECRET,
+            );
+            return await tmsPincodeChecker(deps.tmsRegistry.forApiKey(apiKey))(pincode);
+          } catch {
+            return { valid: false, serviceable: false };
+          }
         };
-        deps.agentDeps.logger?.({
-          model: null,
-          usage: emptyUsage(),
-          fallbackUsed: false,
-          handedOver: true,
-        });
-      }
 
-      try {
-        await deps.repo.appendMessage({
-          conversationId: id,
-          tenantKey: conv.tenantKey,
-          role: "customer",
-          text,
-          language: conv.language,
-        });
-        await deps.repo.appendMessage({
-          conversationId: id,
-          tenantKey: conv.tenantKey,
-          role: "agent",
-          text: result.replyText,
-          language: result.state.language,
-        });
-        await deps.repo.saveAgentTurn(
-          {
-            conversationId: id,
-            state: result.state.phase,
-            reasonCode: result.state.reasonCode,
-            language: result.state.language,
-            collected: result.state.collected as Record<string, unknown>,
-            pendingAction: result.state.pendingAction,
-            askedFor: result.state.askedFor ?? null,
-            pincodeRetries: result.state.pincodeRetries ?? 0,
-            redirectCount: result.state.redirectCount,
-            optedOut: result.state.optedOut,
-            handedOver: result.state.handedOver,
-            outcomeAction: result.outcome.action,
-            outcomeStatus: result.outcome.status,
-          },
-          {
-            conversationId: id,
-            model: result.modelUsed,
-            promptTokens: result.usage.promptTokens,
-            completionTokens: result.usage.completionTokens,
-            totalTokens: result.usage.totalTokens,
-            fallbackUsed: result.fallbackUsed,
-            handedOver: result.state.handedOver,
-            outcomeAction: result.outcome.action,
-          },
-        );
-      } catch {
-        return errorJson(reply, 500, "INTERNAL", "Could not save message");
-      }
+        const now = deps.now?.() ?? new Date();
+        let result: AgentTurnResult;
+        try {
+          result = await runAgentTurn(deps.agentDeps, {
+            state,
+            customerText: text,
+            pincodeChecker,
+            now,
+          });
+        } catch {
+          const safe = state;
+          safe.handedOver = true;
+          safe.phase = "handed_over";
+          result = {
+            replyText: TEMPLATES[language].humanTakeover,
+            state: safe,
+            outcome: { action: "hand_over", status: "closed", needsHumanTakeover: true },
+            modelUsed: null,
+            usage: emptyUsage(),
+            fallbackUsed: false,
+            diagnostics: {
+              maskedText: maskForPrompt(text, {
+                addressLine1: safe.collected.line1,
+                landmark: safe.collected.landmark,
+                city: safe.collected.city,
+                pincode: safe.collected.pincode,
+              }).text,
+              extracted: {},
+              validation: null,
+            },
+          };
+          deps.agentDeps.logger?.({ model: null, usage: emptyUsage(), fallbackUsed: false, handedOver: true });
+        }
 
-      return reply.code(200).send({ messages: [{ text: result.replyText }] });
+        let finalReply = result.replyText;
+        let finalOutcome = result.outcome;
+        let finalState = result.state;
+        let writebackStatus: string | null = null;
+        let lastActionType: string | null = null;
+        let lastActionIdempotencyKey: string | null = null;
+
+        // Execute write-back only from ready_to_write outcomes, and opt_out action (opt-out ONLY).
+        const shouldWriteback =
+          result.outcome.status === "ready_to_write" ||
+          result.outcome.action === "opt_out";
+        if (shouldWriteback) {
+          try {
+            const wb = await executeWriteback(
+              {
+                repo: deps.repo,
+                tmsRegistry: deps.tmsRegistry,
+                encryptionSecret: deps.env.TMS_KEY_ENCRYPTION_SECRET,
+                now: () => deps.now?.() ?? new Date(),
+              },
+              {
+                conversation: conv,
+                state: result.state,
+                outcomeAction: result.outcome.action,
+                collected: result.state.collected,
+              },
+            );
+            if (wb) {
+              finalReply = wb.replyText;
+              writebackStatus = wb.ledgerStatus;
+              lastActionType = wb.actionType;
+              lastActionIdempotencyKey = wb.idempotencyKey || null;
+              if (wb.status === "succeeded" || wb.status === "already_succeeded") {
+                finalState = { ...finalState, phase: "closed_opted_out" as AgentPhase, optedOut: result.outcome.action === "opt_out" ? true : finalState.optedOut };
+                if (result.outcome.action !== "opt_out") {
+                  finalState = { ...finalState, phase: "ready_to_write" as AgentPhase }; // resolved is tracked on conversation
+                }
+                // conversation is marked resolved by writeback; keep state consistent
+                finalState = { ...finalState, handedOver: false };
+                finalOutcome = { ...finalOutcome, status: "closed" };
+              } else {
+                // unknown/failed - never claim success
+                finalState = { ...finalState, handedOver: true, phase: "handed_over" as AgentPhase };
+                finalOutcome = { ...finalOutcome, status: "closed", needsHumanTakeover: true };
+              }
+            }
+          } catch {
+            // Writeback threw unexpectedly - never claim success.
+            finalReply = language === "hi" || language === "hinglish"
+              ? "Aapka request note kar liya gaya hai. Hamari team iski confirmation karegi."
+              : language === "ta"
+                ? "உங்கள் கோரிக்கை பதிவு செய்யப்பட்டது. எங்கள் குழு உறுதிப்படுத்தும்."
+                : "Your request has been noted. Our team will confirm it shortly.";
+            finalState = { ...finalState, handedOver: true, phase: "handed_over" as AgentPhase };
+            finalOutcome = { ...finalOutcome, status: "closed", needsHumanTakeover: true };
+            writebackStatus = "unknown";
+            try {
+              await deps.repo.markConversationHandedOver({ conversationId: id, tenantKey: conv.tenantKey, reason: "writeback_exception" });
+              await deps.repo.cancelReminder(id);
+              await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "takeover", detail: { reason: "writeback_exception" } });
+            } catch { /* ignore */ }
+          }
+        }
+
+        try {
+          await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
+          await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "agent", text: finalReply, language: finalState.language });
+          await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "customer_message", detail: { masked: safeTimelineTextMasked(text, finalState.collected) } });
+          await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "state_transition", detail: { from: state.phase, to: finalState.phase, action: finalOutcome.action, status: finalOutcome.status } });
+          await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "agent_message", detail: { kind: "reply", action: finalOutcome.action } });
+
+          await deps.repo.saveAgentTurn(
+            {
+              conversationId: id,
+              state: finalState.phase,
+              reasonCode: finalState.reasonCode,
+              language: finalState.language,
+              collected: finalState.collected as Record<string, unknown>,
+              pendingAction: finalState.pendingAction,
+              askedFor: finalState.askedFor ?? null,
+              pincodeRetries: finalState.pincodeRetries ?? 0,
+              redirectCount: finalState.redirectCount,
+              optedOut: finalState.optedOut,
+              handedOver: finalState.handedOver,
+              outcomeAction: finalOutcome.action,
+              outcomeStatus: finalOutcome.status,
+              writebackStatus,
+              lastActionType,
+              lastActionIdempotencyKey,
+            },
+            {
+              conversationId: id,
+              model: result.modelUsed,
+              promptTokens: result.usage.promptTokens,
+              completionTokens: result.usage.completionTokens,
+              totalTokens: result.usage.totalTokens,
+              fallbackUsed: result.fallbackUsed,
+              handedOver: finalState.handedOver,
+              outcomeAction: finalOutcome.action,
+            },
+          );
+
+          // Reminder scheduling/cancellation.
+          const convAfter = await deps.repo.getConversation(id, conv.tenantKey);
+          const statusAfter = convAfter?.status ?? conv.status;
+          if (isTerminalConversationStatus(statusAfter) || finalState.handedOver || finalState.optedOut || finalOutcome.status === "ready_to_write" || finalOutcome.status === "closed") {
+            await deps.repo.cancelReminder(id);
+          } else if (shouldScheduleReminder({ ...result, outcome: finalOutcome, state: finalState }, statusAfter)) {
+            await deps.repo.scheduleReminder({ conversationId: id, tenantKey: conv.tenantKey, awb: conv.awb, dueAt: reminderDueAtIso(deps.env, deps.now?.() ?? new Date()) });
+          }
+        } catch {
+          return errorJson(reply, 500, "INTERNAL", "Could not save message");
+        }
+
+        return reply.code(200).send({ messages: [{ text: finalReply }] });
+      });
     },
   );
 }

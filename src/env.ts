@@ -19,6 +19,10 @@ const envSchema = z.object({
   GEMINI_API_KEY: z.string().optional(),
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
   REMINDER_DELAY_MINUTES_DEFAULT: z.coerce.number().int().positive().default(30),
+  REMINDER_DELAY_SECONDS_OVERRIDE: z.coerce.number().int().positive().optional(),
+  // P4 ingestion (optional): polling uses this tenant's TMS API key; never log it.
+  NDR_POLL_TENANT_API_KEY: z.string().min(1).optional(),
+  NDR_POLL_INTERVAL_SECONDS: z.coerce.number().int().positive().default(60),
 });
 
 export type Env = z.infer<typeof envSchema>;
