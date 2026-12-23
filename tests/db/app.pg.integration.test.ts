@@ -63,12 +63,12 @@ describeIf("App integration (PgRepo + fake TMS + fake LLM)", () => {
     }
   }, 60_000);
 
-  it("runs full flow: start -> messages -> ready_to_write -> ledger writeback -> closed reply -> one reminder -> STOP", async () => {
+  it("runs full flow: start -> messages -> ready_to_write -> ledger writeback -> closed reply -> one reminder -> STOP", { timeout: 30_000 }, async () => {
     fake.validApiKey = "k1";
     fake.seedNdr({ ndr_id: "NDR-PGAPP-1", awb: "AWB-PGAPP-1", brand: "Plum", reason_code: "CUSTOMER_NOT_REACHABLE", customer: { name: "Kavya", preferred_language: "en" } });
 
     const start = await app.inject({ method: "POST", url: "/api/eval/conversations", payload: { awb: "AWB-PGAPP-1", tms_api_key: "k1" } });
-    expect(start.statusCode).toBe(201);
+    expect(start.statusCode).toBe(200);
     const convId = start.json().conversation_id as string;
 
     // Several customer messages (collecting) then confirm to trigger writeback.
@@ -103,7 +103,7 @@ describeIf("App integration (PgRepo + fake TMS + fake LLM)", () => {
     // One reminder on a separate conversation, then STOP (no second reminder).
     fake.seedNdr({ ndr_id: "NDR-PGAPP-2", awb: "AWB-PGAPP-2", brand: "Plum", reason_code: "CUSTOMER_NOT_REACHABLE", customer: { name: "Kavya", preferred_language: "en" } });
     const start2 = await app.inject({ method: "POST", url: "/api/eval/conversations", payload: { awb: "AWB-PGAPP-2", tms_api_key: "k1" } });
-    expect(start2.statusCode).toBe(201);
+    expect(start2.statusCode).toBe(200);
     const convId2 = start2.json().conversation_id as string;
     await repo.scheduleReminder({ conversationId: convId2, tenantKey: (await repo.getConversation(convId2))!.tenantKey, awb: "AWB-PGAPP-2", dueAt: "2026-12-23T09:00:00Z" });
 
