@@ -23,6 +23,8 @@ const envSchema = z.object({
   // P4 ingestion (optional): polling uses this tenant's TMS API key; never log it.
   NDR_POLL_TENANT_API_KEY: z.string().min(1).optional(),
   NDR_POLL_INTERVAL_SECONDS: z.coerce.number().int().positive().default(60),
+  // Webhook auth: shared secret header (x-ndr-webhook-secret). Endpoint refuses when unset.
+  NDR_WEBHOOK_SECRET: z.string().min(1).optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;

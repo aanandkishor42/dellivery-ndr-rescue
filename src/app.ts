@@ -1,4 +1,5 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { Env } from "./env.js";
 import { PgRepo } from "./db/pgRepo.js";
 import type { ConversationRepo, HealthChecker } from "./db/repo.js";
@@ -67,8 +68,20 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     }
   });
 
-  // P4: NDR ingestion webhook (deduped by NDR event id). Uses configured tenant API key when present.
+  // P4: NDR ingestion webhook (deduped by NDR event id). Protected by shared secret header.
   app.post("/api/ndr/webhook", async (request, reply) => {
+    const expected = env.NDR_WEBHOOK_SECRET;
+    if (!expected) {
+      return reply.code(503).send({ error: { code: "INGESTION_NOT_CONFIGURED", message: "NDR webhook secret is not configured" } });
+    }
+    const providedHeader = request.headers["x-ndr-webhook-secret"];
+    const provided = Array.isArray(providedHeader) ? providedHeader[0] ?? "" : (providedHeader ?? "");
+    const expectedHash = createHash("sha256").update(String(expected)).digest();
+    const providedHash = createHash("sha256").update(String(provided)).digest();
+    if (!timingSafeEqual(expectedHash, providedHash)) {
+      return reply.code(401).send({ error: { code: "UNAUTHORIZED", message: "Invalid webhook secret" } });
+    }
+
     const tenantApiKey = env.NDR_POLL_TENANT_API_KEY;
     if (!tenantApiKey) {
       return reply.code(503).send({ error: { code: "INGESTION_NOT_CONFIGURED", message: "NDR ingestion tenant key is not configured" } });
