@@ -72,6 +72,14 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       language: input.openingLanguage ?? input.language ?? null,
       createdAt: now,
     });
+    this.timeline.push({
+      tenantKey: conv.tenantKey,
+      conversationId: conv.id,
+      awb: conv.awb,
+      eventType: "conversation_started",
+      detail: { reason_code: conv.reasonCode, ndr_id: conv.ndrId ?? null },
+      createdAt: now,
+    });
     return conv;
   }
 
@@ -119,7 +127,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
 
   async saveAgentTurn(state: AgentStateRecord, usage: AgentTurnUsageRecord): Promise<void> {
     this.agentStates.set(state.conversationId, { ...state });
-    this.agentTurns.push({ ...usage });
+    this.agentTurns.push({ ...usage, outcomeAction: usage.outcomeAction ?? "none" });
     const conv = this.conversations.get(state.conversationId);
     if (conv) {
       // Preserve terminal resolved/closed statuses set by writeback/reminder flows.
@@ -313,6 +321,14 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     const key = `${input.tenantKey}::${input.ndrId}`;
     if (this.ndrEvents.has(key)) return { inserted: false };
     this.ndrEvents.add(key);
+    this.timeline.push({
+      tenantKey: input.tenantKey,
+      conversationId: null,
+      awb: input.awb,
+      eventType: "ndr_received",
+      detail: { ndr_id: input.ndrId, reason_code: input.reasonCode, source: input.source },
+      createdAt: new Date().toISOString(),
+    });
     return { inserted: true };
   }
 }

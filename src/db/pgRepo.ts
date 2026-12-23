@@ -270,7 +270,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
           usage.totalTokens,
           usage.fallbackUsed,
           usage.handedOver,
-          usage.outcomeAction,
+          usage.outcomeAction ?? 'none',
           now,
         ],
       );
