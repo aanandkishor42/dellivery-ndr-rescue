@@ -156,21 +156,40 @@ function defineRepoContract(
       expect((await repo.getConversation(b.id, b.tenantKey))?.status).toBe("awaiting_customer");
     });
 
-    it("schedules, claims, marks sent, and cancels reminders", async () => {
+    it("reminder claim lifecycle: schedule, not due, claim once, mark sent, cancel", async () => {
       const conv = await seed("AWB-C7");
-      await repo.scheduleReminder({ conversationId: conv.id, tenantKey: conv.tenantKey, awb: conv.awb, dueAt: new Date(Date.now() - 60_000).toISOString() });
-      const claimed = await repo.claimDueReminders(new Date().toISOString(), 10);
+      const past = "2026-12-23T09:00:00.000Z";
+      const future = "2026-12-23T11:00:00.000Z";
+      const beforeDue = "2026-12-23T10:00:00.000Z";
+      const afterDue = "2026-12-23T10:01:00.000Z";
+
+      await repo.scheduleReminder({ conversationId: conv.id, tenantKey: conv.tenantKey, awb: conv.awb, dueAt: future });
+
+      // Not yet due: nothing claimed.
+      const notDue = await repo.claimDueReminders(beforeDue, 10);
+      expect(notDue.find((r) => r.conversationId === conv.id)).toBeUndefined();
+
+      // Reschedule (customer replied) to a due time and claim exactly once.
+      await repo.scheduleReminder({ conversationId: conv.id, tenantKey: conv.tenantKey, awb: conv.awb, dueAt: past });
+      const claimed = await repo.claimDueReminders(afterDue, 10);
       const mine = claimed.find((r) => r.conversationId === conv.id);
       expect(mine).toBeTruthy();
-      await repo.markReminderSent(mine!.id, new Date().toISOString());
-      const claimedAgain = await repo.claimDueReminders(new Date().toISOString(), 10);
-      expect(claimedAgain.find((r) => r.conversationId === conv.id)).toBeUndefined();
+      expect(mine!.status).toBe("claimed");
+      expect(mine!.attempts).toBe(1);
 
-      // cancel
+      // Claiming must be exclusive BEFORE markReminderSent (in-flight worker protection).
+      const claimedTwice = await repo.claimDueReminders(afterDue, 10);
+      expect(claimedTwice.find((r) => r.conversationId === conv.id)).toBeUndefined();
+
+      await repo.markReminderSent(mine!.id, afterDue);
+      const claimedAfterSent = await repo.claimDueReminders(afterDue, 10);
+      expect(claimedAfterSent.find((r) => r.conversationId === conv.id)).toBeUndefined();
+
+      // Cancel before claim: never returned.
       const conv2 = await seed("AWB-C7B");
-      await repo.scheduleReminder({ conversationId: conv2.id, tenantKey: conv2.tenantKey, awb: conv2.awb, dueAt: new Date(Date.now() - 60_000).toISOString() });
+      await repo.scheduleReminder({ conversationId: conv2.id, tenantKey: conv2.tenantKey, awb: conv2.awb, dueAt: past });
       await repo.cancelReminder(conv2.id);
-      const claimed2 = await repo.claimDueReminders(new Date().toISOString(), 10);
+      const claimed2 = await repo.claimDueReminders(afterDue, 10);
       expect(claimed2.find((r) => r.conversationId === conv2.id)).toBeUndefined();
     });
 
