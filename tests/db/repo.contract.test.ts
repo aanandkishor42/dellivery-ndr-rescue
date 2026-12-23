@@ -227,6 +227,28 @@ function defineRepoContract(
       expect(due.find((r) => r.conversationId === b.id)).toBeUndefined();
     });
 
+    it("new conversation for an opted-out customer has no opening message and is marked opted_out", async () => {
+      const customerHash = "hmac-customer-opt-contract-new";
+      await repo.registerOptOut({ tenantKey: "tenant-1", customerHash, source: "stop" });
+      expect(await repo.isOptedOut("tenant-1", customerHash)).toBe(true);
+      // New conversation for the opted-out customer: created without an opening message.
+      const c = await repo.createConversation({
+        tenantKey: "tenant-1",
+        tmsKeyEncrypted: "enc-test",
+        awb: "AWB-OPT-C",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        brand: "Plum",
+        language: "en",
+        customerHash,
+        openingText: "",
+      });
+      await repo.markConversationOptedOut({
+        conversationId: c.id, tenantKey: c.tenantKey, at: "2026-12-23T10:30:00.000Z", source: "registry",
+      });
+      expect((await repo.getConversation(c.id, c.tenantKey))?.status).toBe("opted_out");
+      expect((await repo.listMessages(c.id, c.tenantKey)).filter((m) => m.role === "agent")).toHaveLength(0);
+    });
+
     it("ingests NDR events idempotently by tenant+ndr id and records timeline", async () => {
       const first = await repo.ingestNdrEvent({ tenantKey: "tenant-1", ndrId: "NDR-1", awb: "AWB-C8", brand: "Plum", reasonCode: "COD_NOT_READY", payload: { ndr_id: "NDR-1" }, source: "webhook" });
       expect(first.inserted).toBe(true);
