@@ -201,6 +201,22 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     return existing;
   }
 
+  async resetActionLedgerForRetry(input: UpsertActionLedgerInput): Promise<ActionLedgerRecord> {
+    const k = this.actionKey(input.conversationId, input.actionType);
+    const existing = this.actions.get(k);
+    if (!existing) {
+      return this.insertActionLedgerPending(input);
+    }
+    existing.id = input.id;
+    existing.normalizedPayload = { ...input.normalizedPayload };
+    existing.status = input.status;
+    existing.tmsResponse = input.tmsResponse ?? null;
+    existing.error = input.error ?? null;
+    existing.updatedAt = new Date().toISOString();
+    existing.lastVerifiedAt = input.lastVerifiedAt ?? null;
+    return existing;
+  }
+
   async markConversationResolved(input: { conversationId: string; tenantKey: string; resolvedAt: string }): Promise<void> {
     const conv = this.conversations.get(input.conversationId);
     if (!conv || conv.tenantKey !== input.tenantKey) return;
@@ -217,6 +233,13 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       state.handedOver = true;
       state.state = "handed_over";
     }
+  }
+
+  async markConversationOpsFollowup(input: { conversationId: string; tenantKey: string; reason: string }): Promise<void> {
+    const conv = this.conversations.get(input.conversationId);
+    if (!conv || conv.tenantKey !== input.tenantKey) return;
+    conv.status = "ops_followup";
+    // Do NOT mark agent state as handed_over; customer may reply and resume normal flow.
   }
 
   async scheduleReminder(input: { conversationId: string; tenantKey: string; awb: string; dueAt: string }): Promise<void> {
@@ -257,8 +280,8 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       r.attempts += 1;
       const conv = this.conversations.get(r.conversationId);
       const state = this.agentStates.get(r.conversationId);
-      // skip if conversation is already closed/resolved/handed_over
-      if (!conv || conv.status === "resolved" || conv.status === "closed" || conv.status === "handed_over") {
+      // skip if conversation is already closed/resolved/handed_over/ops_followup
+      if (!conv || conv.status === "resolved" || conv.status === "closed" || conv.status === "handed_over" || conv.status === "ops_followup") {
         r.status = "cancelled";
         continue;
       }

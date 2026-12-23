@@ -152,6 +152,56 @@ describe("P4 writeback", () => {
     expect(fake.calls.filter((c) => c.method === "POST" && c.url.includes("/reattempt"))).toHaveLength(1);
   });
 
+  it("definitive 4xx failure allows corrected retry with new idempotency key; succeeded/unknown block", async () => {
+    const { app, fake, repo, tmsRegistry } = await setup();
+    const convId = await (async () => {
+      fake.validApiKey = "k1";
+      fake.seedNdr({ ndr_id: "NDR-R4", awb: "AWB-R4", brand: "Plum", reason_code: "CUSTOMER_NOT_REACHABLE", customer: { name: "K", preferred_language: "en" } });
+      const start = await app.inject({ method: "POST", url: "/api/eval/conversations", payload: { awb: "AWB-R4", tms_api_key: "k1" } });
+      return start.json().conversation_id as string;
+    })();
+    const conv = (await repo.getConversation(convId))!;
+    const baseState: any = { reasonCode: conv.reasonCode, language: "en", phase: "ready_to_write", collected: { date: "2026-12-24", slot: "morning" }, pendingAction: "reattempt", askedFor: null, pincodeRetries: 0, redirectCount: 0, optedOut: false, handedOver: false };
+    const deps = { repo, tmsRegistry, encryptionSecret: TEST_ENCRYPTION_SECRET, now: () => new Date("2026-12-23T10:00:00Z") };
+
+    // Definitive 4xx failure (BAD_DATE) -> failed, but not permanently blocking.
+    fake.setFault("POST", "/v1/shipments/AWB-R4/reattempt", { status400: true });
+    const r1 = await executeWriteback(deps, { conversation: conv, state: baseState, outcomeAction: "reattempt", collected: { date: "2026-12-24", slot: "morning" } as any });
+    expect(r1?.status).toBe("failed");
+    expect(r1?.ledgerStatus).toBe("failed");
+    expect(fake.appliedWrites.filter((c) => c.url.includes("/reattempt"))).toHaveLength(0);
+
+    // Corrected payload => new idempotency key => allowed retry, succeeds.
+    fake.clearFault("POST", "/v1/shipments/AWB-R4/reattempt");
+    const r2 = await executeWriteback(deps, { conversation: conv, state: { ...baseState, collected: { date: "2026-12-25", slot: "afternoon" } }, outcomeAction: "reattempt", collected: { date: "2026-12-25", slot: "afternoon" } as any });
+    expect(r2?.status).toBe("succeeded");
+    expect(r2?.idempotencyKey).not.toBe(r1?.idempotencyKey);
+    expect(fake.appliedWrites.filter((c) => c.url.includes("/reattempt"))).toHaveLength(1);
+
+    // Succeeded action blocks any second write (even different payload).
+    const r3 = await executeWriteback(deps, { conversation: conv, state: { ...baseState, collected: { date: "2026-12-26", slot: "evening" } }, outcomeAction: "reattempt", collected: { date: "2026-12-26", slot: "evening" } as any });
+    expect(r3?.status).toBe("already_succeeded");
+    expect(fake.appliedWrites.filter((c) => c.url.includes("/reattempt"))).toHaveLength(1);
+
+    // Unknown action blocks any second write.
+    const conv2Id = await (async () => {
+      fake.seedNdr({ ndr_id: "NDR-R5", awb: "AWB-R5", brand: "Plum", reason_code: "CUSTOMER_NOT_REACHABLE", customer: { name: "K", preferred_language: "en" } });
+      const start = await app.inject({ method: "POST", url: "/api/eval/conversations", payload: { awb: "AWB-R5", tms_api_key: "k1" } });
+      return start.json().conversation_id as string;
+    })();
+    const conv2 = (await repo.getConversation(conv2Id))!;
+    const state2: any = { ...baseState, collected: { date: "2026-12-24", slot: "morning" } };
+    fake.setFault("POST", "/v1/shipments/AWB-R5/reattempt", { status500: true });
+    fake.setFault("GET", "/v1/shipments/AWB-R5", { status500: true });
+    const u1 = await executeWriteback({ ...deps }, { conversation: conv2, state: state2, outcomeAction: "reattempt", collected: { date: "2026-12-24", slot: "morning" } as any });
+    expect(u1?.status).toBe("unknown");
+    fake.clearFault("POST", "/v1/shipments/AWB-R5/reattempt");
+    fake.clearFault("GET", "/v1/shipments/AWB-R5");
+    const u2 = await executeWriteback({ ...deps }, { conversation: conv2, state: { ...state2, collected: { date: "2026-12-25", slot: "afternoon" } }, outcomeAction: "reattempt", collected: { date: "2026-12-25", slot: "afternoon" } as any });
+    expect(u2?.status).toBe("unknown");
+    expect(fake.appliedWrites.filter((c) => c.url.includes("AWB-R5/reattempt"))).toHaveLength(0);
+  });
+
   it("opt-out calls /opt-out ONLY and never RTO", async () => {
     const provider = new FakeLlmProvider([]);
     const agentDeps: AgentDeps = { llm: new AgentLlmClient({ provider, primaryModel: "m", backoffMs: 0, sleep: async () => {} }) };

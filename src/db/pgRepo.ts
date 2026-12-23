@@ -357,6 +357,23 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     return mapAction(res.rows[0] as Record<string, unknown>);
   }
 
+  async resetActionLedgerForRetry(input: any): Promise<any> {
+    const now = new Date().toISOString();
+    const res = await this.pool.query(
+      `UPDATE actions_ledger
+          SET id=$3, payload=$4, normalized_payload=$4, status=$5, tms_response=$6, error=$7, updated_at=$8, last_verified_at=$9
+        WHERE conversation_id=$1 AND action_type=$2
+        RETURNING *`,
+      [input.conversationId, input.actionType, input.id,
+       JSON.stringify(input.normalizedPayload ?? {}), input.status,
+       input.tmsResponse ? JSON.stringify(input.tmsResponse) : null,
+       input.error ? JSON.stringify(input.error) : null,
+       now, input.lastVerifiedAt ?? null],
+    );
+    if (res.rows.length === 0) return this.insertActionLedgerPending(input);
+    return mapAction(res.rows[0] as Record<string, unknown>);
+  }
+
   async markConversationResolved(input: { conversationId: string; tenantKey: string; resolvedAt: string }): Promise<void> {
     await this.pool.query(
       `UPDATE conversations SET status='resolved', resolved_at=$3, closed_at=COALESCE(closed_at,$3), updated_at=$3 WHERE id=$1 AND tenant_key=$2`,
@@ -369,6 +386,12 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     await this.pool.query(`UPDATE conversations SET status='handed_over', updated_at=$3 WHERE id=$1 AND tenant_key=$2`, [input.conversationId, input.tenantKey, now]);
     await this.pool.query(`UPDATE conversation_state SET handed_over=true, state='handed_over', updated_at=$2 WHERE conversation_id=$1`, [input.conversationId, now]);
     await this.appendTimelineEvent({ tenantKey: input.tenantKey, conversationId: input.conversationId, awb: (await this.getConversation(input.conversationId, input.tenantKey))?.awb ?? '', eventType: 'takeover', detail: { reason: input.reason } });
+  }
+
+  async markConversationOpsFollowup(input: { conversationId: string; tenantKey: string; reason: string }): Promise<void> {
+    const now = new Date().toISOString();
+    await this.pool.query(`UPDATE conversations SET status='ops_followup', updated_at=$3 WHERE id=$1 AND tenant_key=$2`, [input.conversationId, input.tenantKey, now]);
+    // Do NOT set handed_over; customer may reply and resume normal agent flow.
   }
 
   async scheduleReminder(input: { conversationId: string; tenantKey: string; awb: string; dueAt: string }): Promise<void> {
@@ -396,7 +419,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
          FROM reminders r
          JOIN conversations c ON c.id = r.conversation_id
          WHERE r.status='pending' AND r.due_at <= $1
-           AND c.status NOT IN ('resolved','closed','handed_over')
+           AND c.status NOT IN ('resolved','closed','handed_over','ops_followup')
          ORDER BY r.due_at ASC
          FOR UPDATE OF r SKIP LOCKED
          LIMIT $2`,
@@ -417,7 +440,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
           brand: row.brand ?? null,
         });
       }
-      await client.query(`UPDATE reminders SET status='cancelled' WHERE status='pending' AND due_at <= $1 AND conversation_id IN (SELECT id FROM conversations WHERE status IN ('resolved','closed','handed_over'))`, [nowIso]);
+      await client.query(`UPDATE reminders SET status='cancelled' WHERE status='pending' AND due_at <= $1 AND conversation_id IN (SELECT id FROM conversations WHERE status IN ('resolved','closed','handed_over','ops_followup'))`, [nowIso]);
       await client.query('COMMIT');
       return out;
     } catch (e) {

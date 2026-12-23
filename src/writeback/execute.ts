@@ -183,46 +183,66 @@ export async function executeWriteback(deps: WritebackDeps, args: {
   const idempotencyKey = deterministicIdempotencyKey(conversation.id, normalized.actionType, normalized.payload as Record<string, unknown>);
   const existing = await deps.repo.getActionLedger(conversation.id, normalized.actionType);
 
+  let canProceed = false;
   if (existing) {
     if (existing.status === "succeeded") {
       return { status: "already_succeeded", actionType: normalized.actionType, idempotencyKey: existing.id, replyText: alreadyHandledReply(language), customerSafeDetail: "already_succeeded", needsHumanTakeover: false, ledgerStatus: "succeeded" };
     }
-    // Non-succeeded existing logical row: never resend a TMS write. Try read-after-write verification.
-    try {
-      const apiKey = await loadConversationTmsKey(deps.repo, conversation.id, deps.encryptionSecret);
-      const tms = deps.tmsRegistry.forApiKey(apiKey);
-      const verified = await readAfterWriteVerify(tms, conversation.awb, normalized);
-      if (verified.landed) {
-        await deps.repo.updateActionLedger({ id: existing.id, tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, actionType: normalized.actionType, normalizedPayload: normalized.payload as Record<string, unknown>, status: "succeeded", tmsResponse: { verified: true, payment_link: verified.paymentLink ?? undefined }, lastVerifiedAt: nowIso });
-        await deps.repo.markConversationResolved({ conversationId: conversation.id, tenantKey: conversation.tenantKey, resolvedAt: nowIso });
-        await deps.repo.cancelReminder(conversation.id);
-        await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "writeback_result", detail: { action: normalized.actionType, status: "succeeded", verified: true } });
-        await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "closure", detail: { reason: "verified_on_recheck" } });
-        return { status: "already_succeeded", actionType: normalized.actionType, idempotencyKey: existing.id, replyText: alreadyHandledReply(language), customerSafeDetail: "verified_succeeded_on_recheck", needsHumanTakeover: false, ledgerStatus: "succeeded" };
+
+    // Succeeded/unknown always block a second write. A definitively failed (clear 4xx) row
+    // may be retried with a corrected payload (new idempotency key). Same payload stays blocked.
+    if (existing.status === "failed" && existing.id !== idempotencyKey) {
+      // Corrected payload / new idempotency key: allow a new attempt.
+      await deps.repo.resetActionLedgerForRetry({
+        id: idempotencyKey,
+        tenantKey: conversation.tenantKey,
+        conversationId: conversation.id,
+        awb: conversation.awb,
+        actionType: normalized.actionType,
+        normalizedPayload: normalized.payload as Record<string, unknown>,
+        status: "pending",
+      });
+      canProceed = true;
+    } else {
+      // Unknown, or failed with same payload/key: never resend blindly. Try read-after-write verification.
+      try {
+        const apiKey = await loadConversationTmsKey(deps.repo, conversation.id, deps.encryptionSecret);
+        const tms = deps.tmsRegistry.forApiKey(apiKey);
+        const verified = await readAfterWriteVerify(tms, conversation.awb, normalized);
+        if (verified.landed) {
+          await deps.repo.updateActionLedger({ id: existing.id, tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, actionType: normalized.actionType, normalizedPayload: normalized.payload as Record<string, unknown>, status: "succeeded", tmsResponse: { verified: true, payment_link: verified.paymentLink ?? undefined }, lastVerifiedAt: nowIso });
+          await deps.repo.markConversationResolved({ conversationId: conversation.id, tenantKey: conversation.tenantKey, resolvedAt: nowIso });
+          await deps.repo.cancelReminder(conversation.id);
+          await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "writeback_result", detail: { action: normalized.actionType, status: "succeeded", verified: true } });
+          await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "closure", detail: { reason: "verified_on_recheck" } });
+          return { status: "already_succeeded", actionType: normalized.actionType, idempotencyKey: existing.id, replyText: alreadyHandledReply(language), customerSafeDetail: "verified_succeeded_on_recheck", needsHumanTakeover: false, ledgerStatus: "succeeded" };
+        }
+      } catch {
+        // verification unavailable
       }
-    } catch {
-      // verification unavailable
+      await deps.repo.updateActionLedger({ id: existing.id, tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, actionType: normalized.actionType, normalizedPayload: normalized.payload as Record<string, unknown>, status: existing.status === "failed" ? "failed" : "unknown", error: { message: "duplicate_request_not_resent" }, lastVerifiedAt: nowIso });
+      await deps.repo.markConversationHandedOver({ conversationId: conversation.id, tenantKey: conversation.tenantKey, reason: "writeback_unresolved_duplicate" });
+      await deps.repo.cancelReminder(conversation.id);
+      await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "takeover", detail: { reason: "duplicate_not_resent" } });
+      return { status: existing.status === "failed" ? "failed" : "unknown", actionType: normalized.actionType, idempotencyKey: existing.id, replyText: honestUnknownReply(language), customerSafeDetail: "existing_non_succeeded_ledger_row", needsHumanTakeover: true, ledgerStatus: existing.status === "failed" ? "failed" : "unknown" };
     }
-    await deps.repo.updateActionLedger({ id: existing.id, tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, actionType: normalized.actionType, normalizedPayload: normalized.payload as Record<string, unknown>, status: existing.status === "failed" ? "failed" : "unknown", error: { message: "duplicate_request_not_resent" }, lastVerifiedAt: nowIso });
-    await deps.repo.markConversationHandedOver({ conversationId: conversation.id, tenantKey: conversation.tenantKey, reason: "writeback_unresolved_duplicate" });
-    await deps.repo.cancelReminder(conversation.id);
-    await deps.repo.appendTimelineEvent({ tenantKey: conversation.tenantKey, conversationId: conversation.id, awb: conversation.awb, eventType: "takeover", detail: { reason: "duplicate_not_resent" } });
-    return { status: existing.status === "failed" ? "failed" : "unknown", actionType: normalized.actionType, idempotencyKey: existing.id, replyText: honestUnknownReply(language), customerSafeDetail: "existing_non_succeeded_ledger_row", needsHumanTakeover: true, ledgerStatus: existing.status === "failed" ? "failed" : "unknown" };
   }
 
-  // Insert pending row BEFORE calling TMS.
-  const pendingRow = await deps.repo.insertActionLedgerPending({
-    id: idempotencyKey,
-    tenantKey: conversation.tenantKey,
-    conversationId: conversation.id,
-    awb: conversation.awb,
-    actionType: normalized.actionType,
-    normalizedPayload: normalized.payload as Record<string, unknown>,
-    status: "pending",
-  });
-  // Race: another request inserted the logical row first.
-  if (pendingRow.id !== idempotencyKey || pendingRow.status !== "pending") {
-    return executeWriteback(deps, args);
+  if (!canProceed) {
+    // Insert pending row BEFORE calling TMS.
+    const pendingRow = await deps.repo.insertActionLedgerPending({
+      id: idempotencyKey,
+      tenantKey: conversation.tenantKey,
+      conversationId: conversation.id,
+      awb: conversation.awb,
+      actionType: normalized.actionType,
+      normalizedPayload: normalized.payload as Record<string, unknown>,
+      status: "pending",
+    });
+    // Race: another request inserted the logical row first.
+    if (pendingRow.id !== idempotencyKey || pendingRow.status !== "pending") {
+      return executeWriteback(deps, args);
+    }
   }
 
   // Decrypt TMS key only inside the TMS call path.

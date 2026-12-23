@@ -25,6 +25,7 @@ type NdrEvent = {
 };
 
 export type FakeTmsFault = {
+  status400?: boolean;
   status500?: boolean;
   status429?: boolean;
   retryAfterSeconds?: number;
@@ -130,6 +131,12 @@ export class FakeTmsServer {
       res.setHeader("content-type", "application/json");
       res.setHeader("retry-after", String(fault.retryAfterSeconds ?? 1));
       res.end(JSON.stringify({ error: { code: "RATE_LIMITED", message: "Too many requests" } }));
+      return;
+    }
+    if (fault?.status400) {
+      res.statusCode = 400;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ error: { code: "BAD_DATE", message: "Date not allowed" } }));
       return;
     }
     if (fault?.status500 || random500) {

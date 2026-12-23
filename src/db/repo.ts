@@ -3,7 +3,8 @@ export type ConversationStatus =
   | "awaiting_customer"
   | "handed_over"
   | "closed"
-  | "resolved";
+  | "resolved"
+  | "ops_followup";
 
 export type ConversationRecord = {
   id: string;
@@ -115,9 +116,11 @@ export interface ConversationRepo {
   getActionLedgerById(id: string): Promise<ActionLedgerRecord | null>;
   insertActionLedgerPending(input: UpsertActionLedgerInput): Promise<ActionLedgerRecord>;
   updateActionLedger(input: UpsertActionLedgerInput): Promise<ActionLedgerRecord>;
+  resetActionLedgerForRetry(input: UpsertActionLedgerInput): Promise<ActionLedgerRecord>;
 
   markConversationResolved(input: { conversationId: string; tenantKey: string; resolvedAt: string }): Promise<void>;
   markConversationHandedOver(input: { conversationId: string; tenantKey: string; reason: string }): Promise<void>;
+  markConversationOpsFollowup(input: { conversationId: string; tenantKey: string; reason: string }): Promise<void>;
 
   scheduleReminder(input: { conversationId: string; tenantKey: string; awb: string; dueAt: string }): Promise<void>;
   cancelReminder(conversationId: string): Promise<void>;
