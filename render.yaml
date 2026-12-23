@@ -21,6 +21,8 @@ services:
         value: "30"
       - key: TMS_KEY_ENCRYPTION_SECRET
         sync: false # set in Render dashboard to a random 32+ char secret
+      - key: OPT_OUT_HASH_SECRET
+        sync: false
       - key: EVAL_HOOKS_ENABLED
         value: "true"
       - key: LLM_PROVIDER

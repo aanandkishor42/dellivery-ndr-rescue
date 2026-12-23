@@ -9,6 +9,10 @@ const envSchema = z.object({
   TMS_KEY_ENCRYPTION_SECRET: z
     .string()
     .min(32, "TMS_KEY_ENCRYPTION_SECRET must be at least 32 characters"),
+  // HMAC key for one-way customer hashing in the durable opt-out registry.
+  OPT_OUT_HASH_SECRET: z
+    .string()
+    .min(32, "OPT_OUT_HASH_SECRET must be at least 32 characters"),
   EVAL_HOOKS_ENABLED: z
     .string()
     .default("false")
