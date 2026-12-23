@@ -16,15 +16,22 @@ const { Pool } = pg;
 
 export type PgRepoOptions = {
   connectionString: string;
+  /** Test-only: set search_path to an isolated schema. */
+  schema?: string;
 };
 
 export class PgRepo implements ConversationRepo, HealthChecker {
   readonly pool: pg.Pool;
 
   constructor(options: PgRepoOptions) {
+    const schema = options.schema;
+    if (schema && !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(schema)) {
+      throw new Error("Invalid schema name");
+    }
     this.pool = new Pool({
       connectionString: options.connectionString,
       max: 5,
+      ...(schema ? { options: `-c search_path=${schema},public` } : {}),
     });
   }
 
