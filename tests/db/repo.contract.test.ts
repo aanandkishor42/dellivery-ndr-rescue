@@ -1,0 +1,219 @@
+import crypto from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { InMemoryRepo } from "../../src/db/memoryRepo.js";
+import { PgRepo } from "../../src/db/pgRepo.js";
+import { runMigrations } from "../../src/db/migrate.js";
+import type { ConversationRepo } from "../../src/db/repo.js";
+
+const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
+const migrationsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../migrations");
+
+function defineRepoContract(
+  name: string,
+  setup: () => Promise<{ repo: ConversationRepo; cleanup: () => Promise<void> }>,
+  hookTimeout = 60_000,
+) {
+  describe(name, () => {
+    let repo: ConversationRepo;
+    let cleanup: () => Promise<void>;
+
+    beforeAll(async () => {
+      const s = await setup();
+      repo = s.repo;
+      cleanup = s.cleanup;
+    }, hookTimeout);
+
+    afterAll(async () => {
+      if (cleanup) await cleanup();
+    }, hookTimeout);
+
+    async function seed(awb: string) {
+      return repo.createConversation({
+        tenantKey: "tenant-1",
+        tmsKeyEncrypted: "enc-test",
+        awb,
+        ndrId: `NDR-${awb}`,
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        brand: "Plum",
+        language: "en",
+        openingText: "hi",
+        openingLanguage: "en",
+      });
+    }
+
+    it("creates and reads a conversation (tenant scoped) and exposes encrypted key only internally", async () => {
+      const conv = await seed("AWB-C1");
+      expect(conv.awb).toBe("AWB-C1");
+      expect(conv.status).toBe("awaiting_customer");
+      const got = await repo.getConversation(conv.id, "tenant-1");
+      expect(got?.id).toBe(conv.id);
+      expect(await repo.getConversation(conv.id, "wrong-tenant")).toBeNull();
+      expect(await repo.getEncryptedTmsKey(conv.id, "tenant-1")).toBe("enc-test");
+      expect(await repo.getEncryptedTmsKey(conv.id, "wrong-tenant")).toBeNull();
+    });
+
+    it("appends/lists messages and records conversation_started timeline at creation", async () => {
+      const conv = await seed("AWB-C2");
+      const m = await repo.appendMessage({ conversationId: conv.id, tenantKey: conv.tenantKey, role: "customer", text: "hello", language: "en" });
+      expect(m.role).toBe("customer");
+      const msgs = await repo.listMessages(conv.id, conv.tenantKey);
+      expect(msgs.map((x) => x.role)).toEqual(["agent", "customer"]);
+      const tl = await repo.listTimeline(conv.awb, conv.tenantKey);
+      expect(tl[0]?.eventType).toBe("conversation_started");
+      expect(tl[0]?.detail).toMatchObject({ reason_code: "CUSTOMER_NOT_REACHABLE" });
+    });
+
+    it("saves agent turn and preserves resolved/closed status", async () => {
+      const conv = await seed("AWB-C3");
+      await repo.markConversationResolved({ conversationId: conv.id, tenantKey: conv.tenantKey, resolvedAt: new Date().toISOString() });
+      await repo.saveAgentTurn(
+        {
+          conversationId: conv.id, state: "opened", reasonCode: conv.reasonCode, language: "en", collected: {},
+          pendingAction: null, askedFor: null, pincodeRetries: 0, redirectCount: 0, optedOut: false, handedOver: false,
+          outcomeAction: null, outcomeStatus: null, writebackStatus: null, lastActionType: null, lastActionIdempotencyKey: null,
+        },
+        { conversationId: conv.id, model: "test-model", promptTokens: 1, completionTokens: 1, totalTokens: 2, fallbackUsed: false, handedOver: false, outcomeAction: "none" },
+      );
+      const after = await repo.getConversation(conv.id, conv.tenantKey);
+      expect(after?.status).toBe("resolved");
+      const state = await repo.getAgentState(conv.id);
+      expect(state?.conversationId).toBe(conv.id);
+      expect(state?.reasonCode).toBe("CUSTOMER_NOT_REACHABLE");
+    });
+
+    it("supports agent turn with no real outcome action (collecting turn uses 'none')", async () => {
+      const conv = await seed("AWB-C3B");
+      await repo.saveAgentTurn(
+        {
+          conversationId: conv.id, state: "collecting", reasonCode: conv.reasonCode, language: "en", collected: {},
+          pendingAction: null, askedFor: "date", pincodeRetries: 0, redirectCount: 0, optedOut: false, handedOver: false,
+          outcomeAction: null, outcomeStatus: "collecting", writebackStatus: null, lastActionType: null, lastActionIdempotencyKey: null,
+        },
+        { conversationId: conv.id, model: "test-model", promptTokens: 1, completionTokens: 1, totalTokens: 2, fallbackUsed: false, handedOver: false, outcomeAction: "none" },
+      );
+      const state = await repo.getAgentState(conv.id);
+      expect(state?.state).toBe("collecting");
+    });
+
+    it("appends timeline events and lists by awb/tenant", async () => {
+      const conv = await seed("AWB-C4");
+      await repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: conv.id, awb: conv.awb, eventType: "tms_call", detail: { path: "/reattempt" } });
+      await repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: conv.id, awb: conv.awb, eventType: "writeback_result", detail: { status: "succeeded" } });
+      const tl = await repo.listTimeline(conv.awb, conv.tenantKey);
+      expect(tl.map((t) => t.eventType)).toEqual(["conversation_started", "tms_call", "writeback_result"]);
+      expect(await repo.listTimeline(conv.awb, "wrong-tenant")).toEqual([]);
+    });
+
+    it("ledger: insert-before-call, unique logical action, reset retry, update", async () => {
+      const conv = await seed("AWB-C5");
+      const pending = await repo.insertActionLedgerPending({
+        id: "k1", tenantKey: conv.tenantKey, conversationId: conv.id, awb: conv.awb,
+        actionType: "reattempt", normalizedPayload: { date: "2026-12-24", slot: "morning" }, status: "pending",
+      });
+      expect(pending.status).toBe("pending");
+      expect(pending.id).toBe("k1");
+
+      const dup = await repo.insertActionLedgerPending({
+        id: "k2", tenantKey: conv.tenantKey, conversationId: conv.id, awb: conv.awb,
+        actionType: "reattempt", normalizedPayload: { date: "2026-12-25", slot: "afternoon" }, status: "pending",
+      });
+      expect(dup.id).toBe("k1");
+
+      expect((await repo.getActionLedger(conv.id, "reattempt"))?.id).toBe("k1");
+      expect((await repo.getActionLedgerById("k1"))?.conversationId).toBe(conv.id);
+
+      const failed = await repo.updateActionLedger({
+        id: "k1", tenantKey: conv.tenantKey, conversationId: conv.id, awb: conv.awb,
+        actionType: "reattempt", normalizedPayload: { date: "2026-12-24", slot: "morning" }, status: "failed",
+        error: { code: "BAD_DATE" },
+      });
+      expect(failed.status).toBe("failed");
+
+      const retried = await repo.resetActionLedgerForRetry({
+        id: "k3", tenantKey: conv.tenantKey, conversationId: conv.id, awb: conv.awb,
+        actionType: "reattempt", normalizedPayload: { date: "2026-12-25", slot: "afternoon" }, status: "pending",
+      });
+      expect(retried.id).toBe("k3");
+      expect(retried.status).toBe("pending");
+      expect((await repo.getActionLedger(conv.id, "reattempt"))?.id).toBe("k3");
+    });
+
+    it("marks handed_over and ops_followup statuses", async () => {
+      const a = await seed("AWB-C6A");
+      await repo.markConversationHandedOver({ conversationId: a.id, tenantKey: a.tenantKey, reason: "test" });
+      expect((await repo.getConversation(a.id, a.tenantKey))?.status).toBe("handed_over");
+
+      const b = await seed("AWB-C6B");
+      await repo.markConversationOpsFollowup({ conversationId: b.id, tenantKey: b.tenantKey, reason: "reminder" });
+      expect((await repo.getConversation(b.id, b.tenantKey))?.status).toBe("ops_followup");
+      // ops_followup is not a handover; saveAgentTurn should be able to resume it.
+      await repo.saveAgentTurn(
+        { conversationId: b.id, state: "collecting", reasonCode: b.reasonCode, language: "en", collected: {}, pendingAction: null, askedFor: null, pincodeRetries: 0, redirectCount: 0, optedOut: false, handedOver: false },
+        { conversationId: b.id, model: "m", promptTokens: 0, completionTokens: 0, totalTokens: 0, fallbackUsed: false, handedOver: false, outcomeAction: "none" },
+      );
+      expect((await repo.getConversation(b.id, b.tenantKey))?.status).toBe("awaiting_customer");
+    });
+
+    it("schedules, claims, marks sent, and cancels reminders", async () => {
+      const conv = await seed("AWB-C7");
+      await repo.scheduleReminder({ conversationId: conv.id, tenantKey: conv.tenantKey, awb: conv.awb, dueAt: new Date(Date.now() - 60_000).toISOString() });
+      const claimed = await repo.claimDueReminders(new Date().toISOString(), 10);
+      const mine = claimed.find((r) => r.conversationId === conv.id);
+      expect(mine).toBeTruthy();
+      await repo.markReminderSent(mine!.id, new Date().toISOString());
+      const claimedAgain = await repo.claimDueReminders(new Date().toISOString(), 10);
+      expect(claimedAgain.find((r) => r.conversationId === conv.id)).toBeUndefined();
+
+      // cancel
+      const conv2 = await seed("AWB-C7B");
+      await repo.scheduleReminder({ conversationId: conv2.id, tenantKey: conv2.tenantKey, awb: conv2.awb, dueAt: new Date(Date.now() - 60_000).toISOString() });
+      await repo.cancelReminder(conv2.id);
+      const claimed2 = await repo.claimDueReminders(new Date().toISOString(), 10);
+      expect(claimed2.find((r) => r.conversationId === conv2.id)).toBeUndefined();
+    });
+
+    it("ingests NDR events idempotently by tenant+ndr id and records timeline", async () => {
+      const first = await repo.ingestNdrEvent({ tenantKey: "tenant-1", ndrId: "NDR-1", awb: "AWB-C8", brand: "Plum", reasonCode: "COD_NOT_READY", payload: { ndr_id: "NDR-1" }, source: "webhook" });
+      expect(first.inserted).toBe(true);
+      const dup = await repo.ingestNdrEvent({ tenantKey: "tenant-1", ndrId: "NDR-1", awb: "AWB-C8", brand: "Plum", reasonCode: "COD_NOT_READY", payload: { ndr_id: "NDR-1" }, source: "poll" });
+      expect(dup.inserted).toBe(false);
+      const tl = await repo.listTimeline("AWB-C8", "tenant-1");
+      const ndrEvents = tl.filter((t) => t.eventType === "ndr_received");
+      expect(ndrEvents).toHaveLength(1);
+      expect(ndrEvents[0]?.detail).toMatchObject({ ndr_id: "NDR-1", source: "webhook" });
+    });
+  });
+}
+
+defineRepoContract("InMemoryRepo contract", async () => ({
+  repo: new InMemoryRepo(),
+  cleanup: async () => {},
+}));
+
+if (TEST_DATABASE_URL) {
+  defineRepoContract(
+    "PgRepo contract (real Postgres)",
+    async () => {
+      const schema = `test_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+      await runMigrations(TEST_DATABASE_URL!, migrationsDir, { schema });
+      const repo = new PgRepo({ connectionString: TEST_DATABASE_URL!, schema });
+      return {
+        repo,
+        cleanup: async () => {
+          try {
+            await repo.pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+          } finally {
+            await repo.close();
+          }
+        },
+      };
+    },
+    60_000,
+  );
+} else {
+  describe.skip("PgRepo contract (real Postgres)", () => {
+    it("requires TEST_DATABASE_URL", () => {});
+  });
+}
