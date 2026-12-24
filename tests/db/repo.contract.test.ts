@@ -249,6 +249,74 @@ function defineRepoContract(
       expect((await repo.listMessages(c.id, c.tenantKey)).filter((m) => m.role === "agent")).toHaveLength(0);
     });
 
+
+    it("lists conversations with filters and returns last message", async () => {
+      const a = await seed("AWB-L1");
+      const b = await repo.createConversation({ tenantKey: "tenant-1", tmsKeyEncrypted: "enc", awb: "AWB-L2", reasonCode: "ADDRESS_ISSUE", brand: "Boat", language: "hi", customerHash: "h2", openingText: "hi" });
+      await repo.appendMessage({ conversationId: a.id, tenantKey: a.tenantKey, role: "customer", text: "hello", language: "en" });
+      await repo.markConversationResolved({ conversationId: b.id, tenantKey: b.tenantKey, resolvedAt: "2026-12-23T10:00:00.000Z" });
+      const all = await repo.listConversations({});
+      expect(all.length).toBeGreaterThanOrEqual(2);
+      const resolved = await repo.listConversations({ status: "resolved" });
+      expect(resolved.some((c) => c.id === b.id)).toBe(true);
+      expect(resolved.every((c) => c.status === "resolved")).toBe(true);
+      const byReason = await repo.listConversations({ reasonCode: "ADDRESS_ISSUE" });
+      expect(byReason.some((c) => c.id === b.id)).toBe(true);
+      expect(byReason.every((c) => c.reasonCode === "ADDRESS_ISSUE")).toBe(true);
+      const byBrand = await repo.listConversations({ brand: "Boat" });
+      expect(byBrand.some((c) => c.id === b.id)).toBe(true);
+      const aRow = all.find((c) => c.id === a.id);
+      expect(aRow?.lastMessageText).toBe("hello");
+    });
+
+    it("sets ops pause takeover and handback and lists ledger actions", async () => {
+      const conv = await seed("AWB-OPS1");
+      await repo.saveAgentTurn(
+        {
+          conversationId: conv.id, state: "collecting", reasonCode: conv.reasonCode, language: "en", collected: { slot: "morning" },
+          pendingAction: null, askedFor: null, pincodeRetries: 0, redirectCount: 0, optedOut: false, handedOver: false,
+          opsPaused: false, outcomeAction: null, outcomeStatus: "collecting", writebackStatus: null, lastActionType: null, lastActionIdempotencyKey: null,
+        },
+        { conversationId: conv.id, model: "test", promptTokens: 1, completionTokens: 2, totalTokens: 3, fallbackUsed: false, handedOver: false, outcomeAction: "none" },
+      );
+      const paused = await repo.setConversationOpsPaused({ conversationId: conv.id, tenantKey: conv.tenantKey, paused: true, at: "2026-12-24T10:00:00.000Z" });
+      expect(paused?.status).toBe("handed_over");
+      const st = await repo.getAgentState(conv.id);
+      expect(st?.opsPaused).toBe(true);
+      expect(st?.handedOver).toBe(true);
+
+      await repo.insertActionLedgerPending({ id: "act-ops-1", tenantKey: conv.tenantKey, conversationId: conv.id, awb: conv.awb, actionType: "reattempt", normalizedPayload: { date: "2026-12-25" }, payload: { date: "2026-12-25" }, status: "pending" });
+      const ledger = await repo.listActionLedger(conv.id);
+      expect(ledger.length).toBe(1);
+      expect(ledger[0]?.actionType).toBe("reattempt");
+
+      const resumed = await repo.setConversationOpsPaused({ conversationId: conv.id, tenantKey: conv.tenantKey, paused: false, at: "2026-12-24T10:05:00.000Z" });
+      expect(resumed?.status).toBe("awaiting_customer");
+      const st2 = await repo.getAgentState(conv.id);
+      expect(st2?.opsPaused).toBe(false);
+    });
+
+    it("computes ops metrics with rescued and cost fields", async () => {
+      const conv = await seed("AWB-M1");
+      await repo.appendMessage({ conversationId: conv.id, tenantKey: conv.tenantKey, role: "customer", text: "hi", language: "en" });
+      await repo.saveAgentTurn(
+        {
+          conversationId: conv.id, state: "ready_to_write", reasonCode: conv.reasonCode, language: "en", collected: {},
+          pendingAction: "reattempt", askedFor: null, pincodeRetries: 0, redirectCount: 0, optedOut: false, handedOver: false,
+          outcomeAction: "reattempt", outcomeStatus: "ready_to_write", writebackStatus: "succeeded", lastActionType: "reattempt", lastActionIdempotencyKey: "k1",
+        },
+        { conversationId: conv.id, model: "test", promptTokens: 1000, completionTokens: 500, totalTokens: 1500, fallbackUsed: false, handedOver: false, outcomeAction: "reattempt" },
+      );
+      await repo.insertActionLedgerPending({ id: "act-m1", tenantKey: conv.tenantKey, conversationId: conv.id, awb: conv.awb, actionType: "reattempt", normalizedPayload: {}, payload: {}, status: "succeeded" });
+      await repo.markConversationResolved({ conversationId: conv.id, tenantKey: conv.tenantKey, resolvedAt: new Date(Date.now() + 5 * 60000).toISOString() });
+      const metrics = await repo.getOpsMetrics({ priceInputPerM: 10, priceOutputPerM: 20 });
+      expect(metrics.contacted).toBeGreaterThanOrEqual(1);
+      expect(metrics.resolved).toBeGreaterThanOrEqual(1);
+      expect(metrics.rescuedCount).toBeGreaterThanOrEqual(1);
+      expect(metrics.tokenUsage.totalTokens).toBeGreaterThanOrEqual(1500);
+      expect(typeof metrics.totalCostInr).toBe('number');
+      expect(typeof metrics.costPerRescuedShipmentInr).toBe('number');
+    });
     it("ingests NDR events idempotently by tenant+ndr id and records timeline", async () => {
       const first = await repo.ingestNdrEvent({ tenantKey: "tenant-1", ndrId: "NDR-1", awb: "AWB-C8", brand: "Plum", reasonCode: "COD_NOT_READY", payload: { ndr_id: "NDR-1" }, source: "webhook" });
       expect(first.inserted).toBe(true);

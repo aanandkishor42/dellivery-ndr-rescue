@@ -117,10 +117,18 @@ export class FakeTmsServer {
     const body = await readJsonBody(req);
     this.calls.push({ method, url, idempotencyKey, body });
 
-    if (this.validApiKey && header(req, "authorization") !== `Bearer ${this.validApiKey}`) {
-      return json(res, 401, { error: { code: "UNAUTHORIZED", message: "Missing or invalid API key" } });
+    // Sandbox tenant creation is unauthenticated (like real TMS).
+    if (!(method.toUpperCase() === 'POST' && url === '/v1/sandbox/tenants')) {
+      if (this.validApiKey && header(req, "authorization") !== `Bearer ${this.validApiKey}`) {
+        return json(res, 401, { error: { code: "UNAUTHORIZED", message: "Missing or invalid API key" } });
+      }
     }
 
+    if (method.toUpperCase() === 'POST' && url === '/v1/sandbox/tenants') {
+      // Create a throwaway tenant; return api_key used by tests.
+      const apiKey = this.validApiKey ?? 'tms_test_key_1';
+      return json(res, 200, { tenant_id: 'sandbox-tenant', api_key: apiKey, ndr_events: this.ndrEvents.size });
+    }
     const fault = this.options.faults?.[key(method, url)];
     const random500 = (this.options.random500Rate ?? 0) > 0 && this.random() < (this.options.random500Rate ?? 0);
 
