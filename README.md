@@ -58,6 +58,7 @@ P6 ops console is enabled only when `OPS_USERNAME`, `OPS_PASSWORD`, and `OPS_SES
 
 - **Ops console (`/ops`)**: open `http://localhost:3000/ops` (or the deployed URL `/ops`). Login uses `OPS_USERNAME` / `OPS_PASSWORD`; the server sets a signed httpOnly session cookie using `OPS_SESSION_SECRET`. When those env vars are not all set, `/ops` and `/api/ops/*` return 404 and the server still starts.
 - **Customer chat demo (`/chat`)**: open `http://localhost:3000/chat` (or `/chat` on the deployed URL). Click "Create demo session" to create a sandbox TMS tenant on the server (the TMS API key stays server-side and is never sent to the browser), pick an open NDR by reason code/language, then chat. The browser calls `/api/chat/*` endpoints which reuse the same agent/writeback code as the eval endpoints.
+- **Contact rate note**: contact rate within 30 minutes is the share of conversations whose `created_at` is within 30 minutes after NDR `attempted_at` (median `attempted_at` → `created_at` delay is also reported); sandbox NDRs have historical `attempted_at` dates, so the rate looks low on demo data.
 - **Build/deploy**: `npm run build` builds the server and the `web/` Vite app into `web/dist`; Fastify serves `web/dist` in the same Render service. `render.yaml` build command installs/builds `web/` too.
 
 ## Eval hook endpoints

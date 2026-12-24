@@ -16,6 +16,8 @@ import type {
 import {
   ACTIVE_EXCLUDED_STATUSES,
   CONVERSATION_STATUSES,
+  median,
+  normalizeIso,
   normalizeListLimit,
   seedCollectedFromAddress,
 } from "./repo.js";
@@ -80,9 +82,9 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       await client.query("BEGIN");
       const convRes = await client.query(
         `INSERT INTO conversations
-          (id, tenant_key, tms_key_encrypted, awb, ndr_id, brand, reason_code, language, customer_hash, status, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'awaiting_customer',$10,$10)
-         RETURNING id, tenant_key, awb, ndr_id, brand, reason_code, language, customer_hash, status, created_at`,
+          (id, tenant_key, tms_key_encrypted, awb, ndr_id, brand, reason_code, language, customer_hash, status, attempted_at, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'awaiting_customer',$10,$11,$11)
+         RETURNING id, tenant_key, awb, ndr_id, brand, reason_code, language, customer_hash, status, attempted_at, created_at`,
         [
           id,
           input.tenantKey,
@@ -93,6 +95,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
           input.reasonCode,
           input.language ?? null,
           input.customerHash ?? null,
+          normalizeIso(input.attemptedAt),
           now,
         ],
       );
@@ -138,12 +141,12 @@ export class PgRepo implements ConversationRepo, HealthChecker {
   async getConversation(id: string, tenantKey?: string): Promise<ConversationRecord | null> {
     const res = tenantKey
       ? await this.pool.query(
-          `SELECT id, tenant_key, awb, ndr_id, brand, reason_code, language, customer_hash, status, created_at, resolved_at
+          `SELECT id, tenant_key, awb, ndr_id, brand, reason_code, language, customer_hash, status, attempted_at, created_at, resolved_at
            FROM conversations WHERE id = $1 AND tenant_key = $2`,
           [id, tenantKey],
         )
       : await this.pool.query(
-          `SELECT id, tenant_key, awb, ndr_id, brand, reason_code, language, customer_hash, status, created_at, resolved_at
+          `SELECT id, tenant_key, awb, ndr_id, brand, reason_code, language, customer_hash, status, attempted_at, created_at, resolved_at
            FROM conversations WHERE id = $1`,
           [id],
         );
@@ -596,10 +599,18 @@ export class PgRepo implements ConversationRepo, HealthChecker {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
        ON CONFLICT (tenant_key, ndr_id) DO NOTHING
        RETURNING id`,
-      [input.tenantKey, input.ndrId, input.awb, input.brand ?? null, input.reasonCode, input.attemptedAt ?? null,
+      [input.tenantKey, input.ndrId, input.awb, input.brand ?? null, input.reasonCode, normalizeIso(input.attemptedAt),
        input.customerHash ?? null, JSON.stringify(input.payload ?? {}), new Date().toISOString(), input.source],
     );
     if ((res.rowCount ?? 0) > 0) {
+      const attemptedAt = normalizeIso(input.attemptedAt);
+      if (attemptedAt) {
+        // Backfill attempted_at on any existing conversation for this NDR shipment.
+        await this.pool.query(
+          `UPDATE conversations SET attempted_at=$3 WHERE tenant_key=$1 AND awb=$2 AND attempted_at IS NULL`,
+          [input.tenantKey, input.awb, attemptedAt],
+        );
+      }
       await this.pool.query(
         `INSERT INTO event_timeline (tenant_key, conversation_id, awb, event_type, detail, created_at)
          VALUES ($1,NULL,$2,'ndr_received',$3,$4)`,
@@ -635,7 +646,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     const limitPlaceholder = params.add(normalizeListLimit(filters.limit));
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const res = await this.pool.query(
-      `SELECT c.id, c.tenant_key, c.awb, c.ndr_id, c.brand, c.reason_code, c.language, c.customer_hash, c.status, c.created_at, c.resolved_at,
+      `SELECT c.id, c.tenant_key, c.awb, c.ndr_id, c.brand, c.reason_code, c.language, c.customer_hash, c.status, c.attempted_at, c.created_at, c.resolved_at,
               (SELECT m.created_at FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
               (SELECT m.text FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_text
          FROM conversations c
@@ -675,7 +686,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     if (input.dateTo) where.push(`c.created_at <= ${params.add(input.dateTo)}`);
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const convsRes = await this.pool.query(
-      `SELECT c.id, c.tenant_key, c.awb, c.ndr_id, c.status, c.created_at, c.resolved_at
+      `SELECT c.id, c.tenant_key, c.awb, c.ndr_id, c.status, c.attempted_at, c.created_at, c.resolved_at
          FROM conversations c ${whereSql}`, params.values);
     const convs = convsRes.rows as any[];
     const ids = convs.map(c=>c.id);
@@ -689,18 +700,19 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       `SELECT DISTINCT conversation_id FROM actions_ledger WHERE conversation_id = ANY($1::text[]) AND status='succeeded' AND action_type IN ('reattempt','address_update','prepaid')`, [ids]) : { rows: [] as any[] };
     const rescuedCount = (rescuedRes.rows as any[]).length;
     const rescuedPct = contacted > 0 ? (rescuedCount / contacted) * 100 : 0;
-    // contact within 30 minutes of conversation start (created_at). (Spec states "within 30 minutes of attempted_at"; attempted_at not stored on conversation, so we use conversation.created_at as start-of-contact window.)
+    // docs/discovery.md: contact rate within 30 minutes = share of conversations
+    // whose created_at is within 30 minutes AFTER the NDR's attempted_at.
     let within30Num = 0;
+    const attemptDelays: number[] = [];
     for (const c of convs) {
-      if (!contactedSet.has(String(c.id))) continue;
-      const firstRes = await this.pool.query(`SELECT created_at FROM messages WHERE conversation_id=$1 AND role='customer' ORDER BY id ASC LIMIT 1`, [c.id]);
-      const first = firstRes.rows[0]?.created_at;
-      if (first) {
-        const diffMin = (new Date(String(first)).getTime() - new Date(String(c.created_at)).getTime()) / 60000;
-        if (diffMin <= 30) within30Num += 1;
-      }
+      if (!c.attempted_at) continue;
+      const delayMin = (new Date(String(c.created_at)).getTime() - new Date(String(c.attempted_at)).getTime()) / 60000;
+      if (!Number.isFinite(delayMin)) continue;
+      attemptDelays.push(delayMin);
+      if (delayMin >= 0 && delayMin <= 30) within30Num += 1;
     }
     const contactRateWithin30MinPct = convs.length > 0 ? (within30Num / convs.length) * 100 : 0;
+    const medianAttemptToCreateDelayMinutes = median(attemptDelays);
     const resolveMins: number[] = [];
     for (const c of convs) {
       if (c.status === 'resolved' && c.resolved_at) {
@@ -709,14 +721,13 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       }
     }
     const avgTimeToResolveMinutes = resolveMins.length ? resolveMins.reduce((a,b)=>a+b,0)/resolveMins.length : null;
-    const sorted = [...resolveMins].sort((a,b)=>a-b);
-    const medianTimeToResolveMinutes = sorted.length ? (sorted.length%2===1 ? sorted[(sorted.length-1)/2] : (sorted[sorted.length/2-1]+sorted[sorted.length/2])/2) : null;
+    const medianTimeToResolveMinutes = median(resolveMins);
     const usageRes = ids.length ? await this.pool.query(`SELECT COALESCE(SUM(prompt_tokens),0) as pt, COALESCE(SUM(completion_tokens),0) as ct, COALESCE(SUM(total_tokens),0) as tt FROM agent_turns WHERE conversation_id = ANY($1::text[])`, [ids]) : { rows: [{pt:0,ct:0,tt:0}] as any[] };
     const tokenUsage = { promptTokens: Number((usageRes.rows[0] as any)?.pt ?? 0), completionTokens: Number((usageRes.rows[0] as any)?.ct ?? 0), totalTokens: Number((usageRes.rows[0] as any)?.tt ?? 0) };
     const hasPricing = typeof input.priceInputPerM === 'number' && typeof input.priceOutputPerM === 'number';
     const totalCostInr = hasPricing ? (tokenUsage.promptTokens/1_000_000)*input.priceInputPerM! + (tokenUsage.completionTokens/1_000_000)*input.priceOutputPerM! : null;
     const costPerRescuedShipmentInr = hasPricing && rescuedCount>0 ? (totalCostInr!/rescuedCount) : null;
-    return { contacted, resolved, rescuedCount, rescuedPct, optOuts, handedOver, contactRateWithin30MinPct, avgTimeToResolveMinutes, medianTimeToResolveMinutes, tokenUsage, costPerRescuedShipmentInr, totalCostInr };
+    return { contacted, resolved, rescuedCount, rescuedPct, optOuts, handedOver, contactRateWithin30MinPct, medianAttemptToCreateDelayMinutes, avgTimeToResolveMinutes, medianTimeToResolveMinutes, tokenUsage, costPerRescuedShipmentInr, totalCostInr };
   }
 
 }
@@ -750,6 +761,7 @@ function mapConversation(row: Record<string, unknown>): ConversationRecord {
     customerHash: (row.customer_hash as string | null) ?? null,
     status: row.status as ConversationRecord["status"],
     createdAt: new Date(String(row.created_at)).toISOString(),
+    attemptedAt: row.attempted_at ? new Date(String(row.attempted_at)).toISOString() : null,
     resolvedAt: row.resolved_at ? new Date(String(row.resolved_at)).toISOString() : null,
   };
 }

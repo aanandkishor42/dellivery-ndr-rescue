@@ -20,6 +20,8 @@ import type {
 import {
   ACTIVE_EXCLUDED_STATUSES,
   CONVERSATION_STATUSES,
+  median,
+  normalizeIso,
   normalizeListLimit,
   seedCollectedFromAddress,
 } from "./repo.js";
@@ -33,7 +35,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
   readonly timeline: Array<{ tenantKey: string; conversationId: string | null; awb: string; eventType: string; detail: Record<string, unknown>; createdAt: string }> = [];
   readonly actions = new Map<string, ActionLedgerRecord>();
   readonly reminders = new Map<string, { id: number; conversationId: string; tenantKey: string; awb: string; dueAt: string; status: "pending" | "claimed" | "sent" | "cancelled"; attempts: number; sentAt?: string | null }>();
-  readonly ndrEvents = new Set<string>(); // tenantKey::ndrId
+  readonly ndrEvents = new Map<string, string | null>(); // tenantKey::ndrId -> attemptedAt
   readonly optOuts = new Map<string, OptOutRecord>(); // tenantKey::customerHash
   private messageId = 1;
   private reminderId = 1;
@@ -56,6 +58,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       customerHash: input.customerHash ?? null,
       status: "awaiting_customer",
       createdAt: now,
+      attemptedAt: normalizeIso(input.attemptedAt),
       resolvedAt: null,
     };
     this.conversations.set(conv.id, conv);
@@ -399,7 +402,16 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
   async ingestNdrEvent(input: NdrIngestInput): Promise<{ inserted: boolean }> {
     const key = `${input.tenantKey}::${input.ndrId}`;
     if (this.ndrEvents.has(key)) return { inserted: false };
-    this.ndrEvents.add(key);
+    const attemptedAt = normalizeIso(input.attemptedAt);
+    this.ndrEvents.set(key, attemptedAt);
+    // Backfill attempted_at on any existing conversation for this NDR shipment.
+    if (attemptedAt) {
+      for (const conv of this.conversations.values()) {
+        if (conv.tenantKey === input.tenantKey && conv.awb === input.awb && !conv.attemptedAt) {
+          conv.attemptedAt = attemptedAt;
+        }
+      }
+    }
     this.timeline.push({
       tenantKey: input.tenantKey,
       conversationId: null,
@@ -471,17 +483,19 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     const rescuedConversations = new Set(rescuedActions.map(a=>a.conversationId));
     const rescuedCount = rescuedConversations.size;
     const rescuedPct = contacted > 0 ? (rescuedCount / contacted) * 100 : 0;
-    let within30Denom = 0;
+    // docs/discovery.md: contact rate within 30 minutes = share of conversations
+    // whose created_at is within 30 minutes AFTER the NDR's attempted_at.
     let within30Num = 0;
+    const attemptDelays: number[] = [];
     for (const c of convs) {
-      within30Denom += 1;
-      const firstCustomer = this.messages.filter(m=>m.conversationId===c.id && m.role==='customer').sort((a,b)=>a.createdAt.localeCompare(b.createdAt))[0];
-      if (firstCustomer) {
-        const diffMin = (new Date(firstCustomer.createdAt).getTime() - new Date(c.createdAt).getTime()) / 60000;
-        if (diffMin <= 30) within30Num += 1;
-      }
+      if (!c.attemptedAt) continue;
+      const delayMin = (new Date(c.createdAt).getTime() - new Date(c.attemptedAt).getTime()) / 60000;
+      if (!Number.isFinite(delayMin)) continue;
+      attemptDelays.push(delayMin);
+      if (delayMin >= 0 && delayMin <= 30) within30Num += 1;
     }
-    const contactRateWithin30MinPct = within30Denom > 0 ? (within30Num / within30Denom) * 100 : 0;
+    const contactRateWithin30MinPct = convs.length > 0 ? (within30Num / convs.length) * 100 : 0;
+    const medianAttemptToCreateDelayMinutes = median(attemptDelays);
     const resolveMins = [];
     for (const c of convs) {
       if (c.status === 'resolved' && c.resolvedAt) {
@@ -490,8 +504,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       }
     }
     const avgTimeToResolveMinutes = resolveMins.length ? resolveMins.reduce((a,b)=>a+b,0)/resolveMins.length : null;
-    const sorted = [...resolveMins].sort((a,b)=>a-b);
-    const medianTimeToResolveMinutes = sorted.length ? (sorted.length%2===1 ? sorted[(sorted.length-1)/2] : (sorted[sorted.length/2-1]+sorted[sorted.length/2])/2) : null;
+    const medianTimeToResolveMinutes = median(resolveMins);
     const turns = this.agentTurns.filter((t)=> convIds.has(t.conversationId));
     const tokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     for (const t of turns) { tokenUsage.promptTokens += t.promptTokens||0; tokenUsage.completionTokens += t.completionTokens||0; tokenUsage.totalTokens += t.totalTokens||0; }
@@ -500,7 +513,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     const hasPricing = typeof priceIn === 'number' && typeof priceOut === 'number';
     const totalCostInr = hasPricing ? (tokenUsage.promptTokens/1_000_000)*priceIn + (tokenUsage.completionTokens/1_000_000)*priceOut : null;
     const costPerRescuedShipmentInr = (hasPricing && rescuedCount>0 && totalCostInr !== null) ? (totalCostInr / rescuedCount) : null;
-    return { contacted, resolved, rescuedCount, rescuedPct, optOuts, handedOver, contactRateWithin30MinPct, avgTimeToResolveMinutes, medianTimeToResolveMinutes, tokenUsage, costPerRescuedShipmentInr, totalCostInr };
+    return { contacted, resolved, rescuedCount, rescuedPct, optOuts, handedOver, contactRateWithin30MinPct, medianAttemptToCreateDelayMinutes, avgTimeToResolveMinutes, medianTimeToResolveMinutes, tokenUsage, costPerRescuedShipmentInr, totalCostInr };
   }
 
 }

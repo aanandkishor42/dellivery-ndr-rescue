@@ -379,6 +379,67 @@ function defineRepoContract(
       expect(st2?.opsPaused).toBe(false);
     });
 
+    it("stores nullable NDR attempted_at on conversations at creation and backfills on ingestion", async () => {
+      const attemptedAt = new Date(Date.now() - 10 * 60_000).toISOString();
+      const conv = await repo.createConversation({
+        tenantKey: "tenant-1",
+        tmsKeyEncrypted: "enc-test",
+        awb: "AWB-ATT-1",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        language: "en",
+        attemptedAt,
+        openingText: "hi",
+      });
+      expect((await repo.getConversation(conv.id, "tenant-1"))?.attemptedAt).toBe(attemptedAt);
+
+      const noAttempt = await seed("AWB-ATT-2");
+      expect((await repo.getConversation(noAttempt.id, "tenant-1"))?.attemptedAt).toBeNull();
+
+      const attemptedLater = new Date(Date.now() - 5 * 60_000).toISOString();
+      await repo.ingestNdrEvent({
+        tenantKey: "tenant-1",
+        ndrId: "NDR-ATT-2",
+        awb: noAttempt.awb,
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        attemptedAt: attemptedLater,
+        payload: {},
+        source: "webhook",
+      });
+      expect((await repo.getConversation(noAttempt.id, "tenant-1"))?.attemptedAt).toBe(attemptedLater);
+    });
+
+    it("getOpsMetrics computes contact rate within 30 minutes of attempted_at and median delay", async () => {
+      const attemptedAt = new Date(Date.now() - 12 * 60_000).toISOString();
+      const conv = await repo.createConversation({
+        tenantKey: "tenant-1",
+        tmsKeyEncrypted: "enc-test",
+        awb: "AWB-ATT-METRICS",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        language: "en",
+        attemptedAt,
+        openingText: "hi",
+      });
+
+      const list = await repo.listConversations({ limit: 500 });
+      expect(list.find((c) => c.id === conv.id)?.attemptedAt).toBe(attemptedAt);
+      const delays = list
+        .map((c) => (c.attemptedAt ? (Date.parse(c.createdAt) - Date.parse(c.attemptedAt)) / 60000 : null))
+        .filter((d): d is number => d !== null && Number.isFinite(d))
+        .sort((a, b) => a - b);
+      const within = delays.filter((d) => d >= 0 && d <= 30).length;
+      const expectedRate = list.length > 0 ? (within / list.length) * 100 : 0;
+      const expectedMedian = delays.length > 0
+        ? (delays.length % 2 === 1
+            ? delays[(delays.length - 1) / 2]
+            : (delays[delays.length / 2 - 1] + delays[delays.length / 2]) / 2)
+        : null;
+
+      const metrics = await repo.getOpsMetrics({});
+      expect(metrics.contactRateWithin30MinPct).toBeCloseTo(expectedRate, 6);
+      if (expectedMedian === null) expect(metrics.medianAttemptToCreateDelayMinutes).toBeNull();
+      else expect(metrics.medianAttemptToCreateDelayMinutes).toBeCloseTo(expectedMedian, 6);
+    });
+
     it("computes ops metrics with rescued and cost fields", async () => {
       const conv = await seed("AWB-M1");
       await repo.appendMessage({ conversationId: conv.id, tenantKey: conv.tenantKey, role: "customer", text: "hi", language: "en" });

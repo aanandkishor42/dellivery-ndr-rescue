@@ -1,6 +1,7 @@
 ﻿import { describe, expect, it } from "vitest";
 import { InMemoryRepo } from "../../src/db/memoryRepo.js";
 import { ingestNdrItems } from "../../src/ingestion/ndr.js";
+import { tenantKeyFromApiKey } from "../../src/lib/tenant.js";
 import { buildApp } from "../../src/app.js";
 import { loadEnv } from "../../src/env.js";
 
@@ -28,6 +29,28 @@ describe("P4 NDR ingestion", () => {
     expect(r1).toEqual({ inserted: 2, deduped: 1 });
     const r2 = await ingestNdrItems(repo, "tenant-key-1", [items[0]], "poll");
     expect(r2).toEqual({ inserted: 0, deduped: 1 });
+  });
+
+  it("carries NDR attempted_at into ingestion and backfills existing conversation", async () => {
+    const repo = new InMemoryRepo();
+    const conv = await repo.createConversation({
+      tenantKey: tenantKeyFromApiKey("tenant-key-1"),
+      tmsKeyEncrypted: "enc",
+      awb: "A-ATT",
+      reasonCode: "ADDRESS_ISSUE",
+      openingText: "hi",
+    });
+    expect((await repo.getConversation(conv.id))?.attemptedAt).toBeNull();
+    const attemptedAt = "2026-12-24T09:00:00.000Z";
+    const res = await ingestNdrItems(
+      repo,
+      "tenant-key-1",
+      [{ ndr_id: "N-ATT", awb: "A-ATT", brand: "Plum", reason_code: "ADDRESS_ISSUE", attempted_at: attemptedAt }] as any,
+      "webhook",
+    );
+    expect(res).toEqual({ inserted: 1, deduped: 0 });
+    expect(repo.ndrEvents.get(`${tenantKeyFromApiKey("tenant-key-1")}::N-ATT`)).toBe(attemptedAt);
+    expect((await repo.getConversation(conv.id))?.attemptedAt).toBe(attemptedAt);
   });
 
   it("webhook refuses when secret is not configured", async () => {

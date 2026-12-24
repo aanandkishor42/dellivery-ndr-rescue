@@ -98,13 +98,15 @@ function MetricsPanel() {
           <div className="metric"><div className="muted">Rescued</div><div className="v">{metrics.rescuedCount}</div><div className="muted">{Number(metrics.rescuedPct).toFixed(1)}%</div></div>
           <div className="metric"><div className="muted">Opt-outs</div><div className="v">{metrics.optOuts}</div></div>
           <div className="metric"><div className="muted">Handed over</div><div className="v">{metrics.handedOver}</div></div>
-          <div className="metric"><div className="muted">Contacted &lt;= 30 min</div><div className="v">{Number(metrics.contactRateWithin30MinPct).toFixed(1)}%</div></div>
+          <div className="metric"><div className="muted">Started &lt;= 30 min after NDR attempt</div><div className="v">{Number(metrics.contactRateWithin30MinPct).toFixed(1)}%</div></div>
+          <div className="metric"><div className="muted">Median attempt &rarr; chat delay</div><div className="v">{metrics.medianAttemptToCreateDelayMinutes == null ? '-' : Number(metrics.medianAttemptToCreateDelayMinutes).toFixed(1)}</div><div className="muted">minutes</div></div>
           <div className="metric"><div className="muted">Avg time to resolve</div><div className="v">{metrics.avgTimeToResolveMinutes == null ? '-' : Number(metrics.avgTimeToResolveMinutes).toFixed(1)}</div><div className="muted">minutes</div></div>
           <div className="metric"><div className="muted">Median time to resolve</div><div className="v">{metrics.medianTimeToResolveMinutes == null ? '-' : Number(metrics.medianTimeToResolveMinutes).toFixed(1)}</div><div className="muted">minutes</div></div>
           <div className="metric"><div className="muted">Token usage</div><div className="v">{metrics.tokenUsage?.totalTokens ?? 0}</div><div className="muted">in {metrics.tokenUsage?.promptTokens ?? 0} / out {metrics.tokenUsage?.completionTokens ?? 0}</div></div>
           <div className="metric"><div className="muted">Cost / rescued (INR)</div><div className="v">{metrics.costPerRescuedShipmentInr == null ? '-' : Number(metrics.costPerRescuedShipmentInr).toFixed(4)}</div><div className="muted">total {metrics.totalCostInr == null ? '-' : Number(metrics.totalCostInr).toFixed(4)}</div></div>
         </div>
       )}
+      <div className="muted" style={{ marginTop: 8 }}>Note: sandbox NDRs have historical attempted_at dates, so the &lt;= 30 min rate reads low on demo data.</div>
     </div>
   )
 }

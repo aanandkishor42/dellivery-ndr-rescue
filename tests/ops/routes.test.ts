@@ -151,10 +151,12 @@ describe("ops endpoints", () => {
   });
 
   it("returns metrics", async () => {
-    const { app, fake } = await setup();
+    const { app, fake, repo } = await setup();
     fake.validApiKey = "tms_test_key_1";
-    fake.seedNdr({ ndr_id: "N1", awb: "A1", brand: "Wakefit", reason_code: "ADDRESS_ISSUE", customer: { name: "Kavya", phone: "9167021521", preferred_language: "en" } });
-    await app.inject({ method: "POST", url: "/api/eval/conversations", payload: { awb: "A1", tms_api_key: "tms_test_key_1" } });
+    const attemptedAt = "2026-12-24T09:00:00.000Z";
+    fake.seedNdr({ ndr_id: "N1", awb: "A1", brand: "Wakefit", reason_code: "ADDRESS_ISSUE", attempted_at: attemptedAt, customer: { name: "Kavya", phone: "9167021521", preferred_language: "en" } });
+    const start = await app.inject({ method: "POST", url: "/api/eval/conversations", payload: { awb: "A1", tms_api_key: "tms_test_key_1" } });
+    expect((await repo.getConversation(start.json().conversation_id))?.attemptedAt).toBe(attemptedAt);
     const cookie = await login(app);
     const res = await app.inject({ method: "GET", url: "/api/ops/metrics", headers: { cookie } });
     expect(res.statusCode).toBe(200);
@@ -162,6 +164,8 @@ describe("ops endpoints", () => {
     expect(body.metrics).toBeTruthy();
     expect(typeof body.metrics.contacted).toBe("number");
     expect(typeof body.metrics.rescuedPct).toBe("number");
+    expect(typeof body.metrics.contactRateWithin30MinPct).toBe("number");
+    expect("medianAttemptToCreateDelayMinutes" in body.metrics).toBe(true);
     expect(body.metrics.tokenUsage).toBeTruthy();
   });
 });

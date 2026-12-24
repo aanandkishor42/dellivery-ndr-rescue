@@ -168,14 +168,14 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
     const optedOut = Boolean(customerHash) ? await deps.repo.isOptedOut(tenantKey, customerHash!) : (ndr as { opted_out?: boolean }).opted_out === true;
     if (optedOut) {
       const now = deps.now?.() ?? new Date();
-      const conv = await deps.repo.createConversation({ tenantKey, tmsKeyEncrypted, awb: ndr.awb ?? awb, ndrId: ndr.ndr_id ?? null, brand: ndr.brand ?? null, reasonCode, language: null, customerHash, existingAddress: ndr.address, openingText: "" });
+      const conv = await deps.repo.createConversation({ tenantKey, tmsKeyEncrypted, awb: ndr.awb ?? awb, ndrId: ndr.ndr_id ?? null, brand: ndr.brand ?? null, reasonCode, language: null, customerHash, existingAddress: ndr.address, attemptedAt: ndr.attempted_at ?? null, openingText: "" });
       await deps.repo.markConversationOptedOut({ conversationId: conv.id, tenantKey, at: now.toISOString(), source: "registry" });
       await deps.repo.cancelReminder(conv.id);
       return reply.code(200).send({ conversation_id: conv.id, messages: [] });
     }
 
     const opening = getOpeningMessage({ reasonCode, preferredLanguage: preferredLang, customerName: ndr.customer?.name, awb: ndr.awb ?? awb });
-    const conv = await deps.repo.createConversation({ tenantKey, tmsKeyEncrypted, awb: ndr.awb ?? awb, ndrId: ndr.ndr_id ?? null, brand: ndr.brand ?? null, reasonCode, language: opening.language, customerHash, existingAddress: ndr.address, openingText: opening.text, openingLanguage: opening.language });
+    const conv = await deps.repo.createConversation({ tenantKey, tmsKeyEncrypted, awb: ndr.awb ?? awb, ndrId: ndr.ndr_id ?? null, brand: ndr.brand ?? null, reasonCode, language: opening.language, customerHash, existingAddress: ndr.address, attemptedAt: ndr.attempted_at ?? null, openingText: opening.text, openingLanguage: opening.language });
     const now = deps.now?.() ?? new Date();
     await deps.repo.appendTimelineEvent({ tenantKey, conversationId: conv.id, awb: conv.awb, eventType: "conversation_started", detail: { reason_code: reasonCode, language: opening.language, ndr_id: ndr.ndr_id ?? null, source: "chat_demo" } });
     await deps.repo.appendTimelineEvent({ tenantKey, conversationId: conv.id, awb: conv.awb, eventType: "agent_message", detail: { kind: "opening", language: opening.language } });

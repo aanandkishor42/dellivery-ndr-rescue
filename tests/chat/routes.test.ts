@@ -48,9 +48,10 @@ describe("chat endpoints", () => {
   });
 
   it("starts a demo conversation and lists/sends messages", async () => {
-    const { app, fake } = await setup();
+    const { app, fake, repo } = await setup();
     fake.validApiKey = "tms_test_key_1";
-    fake.seedNdr({ ndr_id: "N1", awb: "A1", brand: "Wakefit", reason_code: "COD_NOT_READY", customer: { name: "Kavya", phone: "9167021521", preferred_language: "en" } });
+    const attemptedAt = "2026-12-24T09:00:00.000Z";
+    fake.seedNdr({ ndr_id: "N1", awb: "A1", brand: "Wakefit", reason_code: "COD_NOT_READY", attempted_at: attemptedAt, customer: { name: "Kavya", phone: "9167021521", preferred_language: "en" } });
     const session = await app.inject({ method: "POST", url: "/api/chat/demo/session", payload: {} });
     const sid = session.json().demoSessionId;
 
@@ -59,6 +60,7 @@ describe("chat endpoints", () => {
     const started = start.json();
     expect(typeof started.conversation_id).toBe("string");
     expect(started.messages.length).toBe(1);
+    expect((await repo.getConversation(started.conversation_id))?.attemptedAt).toBe(attemptedAt);
 
     const list = await app.inject({ method: "GET", url: `/api/chat/conversations/${started.conversation_id}/messages` });
     expect(list.statusCode).toBe(200);

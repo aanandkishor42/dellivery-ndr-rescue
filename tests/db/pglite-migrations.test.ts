@@ -64,11 +64,40 @@ describe("PGlite migration runner (in-process Postgres)", () => {
       expect(optCols).not.toContain("customer_phone_masked");
       expect(await indexExists(db, "uq_opt_outs_tenant_customer_hash")).toBe(true);
       expect((await columnsOf(db, "conversations"))).toContain("customer_hash");
+      expect((await columnsOf(db, "conversations"))).toContain("attempted_at");
       expect((await columnsOf(db, "ndr_events"))).toContain("customer_hash");
     } finally {
       await db.close();
     }
-  });
+  }, 30_000);
+
+  it("migration 009 is idempotent and attempted_at is nullable", async () => {
+    const db = new PGlite();
+    try {
+      const files = (await listMigrationFiles()).filter((f) => f !== "009_conversation_attempted_at.sql");
+      expect(await listMigrationFiles()).toContain("009_conversation_attempted_at.sql");
+      await applyMigrations(db, files);
+      // Running 009's SQL twice must be a no-op (ADD COLUMN IF NOT EXISTS).
+      const sql = stripBom(await fs.readFile(path.join(migrationsDir, "009_conversation_attempted_at.sql"), "utf8")).trim();
+      await db.exec(sql);
+      await db.exec(sql);
+      const count = await db.query(
+        `SELECT count(*)::int AS n FROM information_schema.columns
+          WHERE table_name='conversations' AND column_name='attempted_at'`,
+      );
+      expect((count.rows[0] as { n: number }).n).toBe(1);
+      const columns = await db.query(
+        `SELECT is_nullable FROM information_schema.columns
+          WHERE table_name='conversations' AND column_name='attempted_at'`,
+      );
+      expect((columns.rows[0] as { is_nullable: string }).is_nullable).toBe("YES");
+      await db.query(`INSERT INTO conversations (id, tenant_key, awb, reason_code) VALUES ('c1','t1','A1','REASON')`);
+      const row = await db.query(`SELECT attempted_at FROM conversations WHERE id='c1'`);
+      expect((row.rows[0] as { attempted_at: unknown }).attempted_at).toBeNull();
+    } finally {
+      await db.close();
+    }
+  }, 30_000);
 
   it("upgrade path: legacy opt_outs row is copied to customer_hash and legacy columns dropped", async () => {
     const db = new PGlite();
@@ -90,5 +119,5 @@ describe("PGlite migration runner (in-process Postgres)", () => {
     } finally {
       await db.close();
     }
-  });
+  }, 30_000);
 });

@@ -18,6 +18,7 @@ export type ConversationRecord = {
   customerHash?: string | null; // HMAC-SHA256 of normalised phone; never a raw phone
   status: ConversationStatus;
   createdAt: string;
+  attemptedAt?: string | null; // NDR attempted_at from the TMS payload
   resolvedAt?: string | null;
 };
 
@@ -47,6 +48,7 @@ export type CreateConversationInput = {
   language?: string | null;
   customerHash?: string | null; // HMAC-SHA256 of normalised phone; never a raw phone
   existingAddress?: ExistingAddress | null; // NDR record on file; seeded into agent state
+  attemptedAt?: string | null; // NDR attempted_at from the TMS payload
   openingText: string;
   openingLanguage?: string | null;
 };
@@ -138,6 +140,20 @@ export function normalizeListLimit(raw: unknown): number {
   return Math.max(0, Math.min(Math.floor(n), 500));
 }
 
+export function normalizeIso(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+export function median(values: number[]): number | null {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted.length % 2 === 1
+    ? sorted[(sorted.length - 1) / 2]!
+    : (sorted[sorted.length / 2 - 1]! + sorted[sorted.length / 2]!) / 2;
+}
+
 export type ConversationListItem = ConversationRecord & {
   lastMessageAt?: string | null;
   lastMessageText?: string | null;
@@ -151,6 +167,7 @@ export type OpsMetrics = {
   optOuts: number;
   handedOver: number;
   contactRateWithin30MinPct: number;
+  medianAttemptToCreateDelayMinutes: number | null;
   avgTimeToResolveMinutes: number | null;
   medianTimeToResolveMinutes: number | null;
   tokenUsage: { promptTokens: number; completionTokens: number; totalTokens: number };

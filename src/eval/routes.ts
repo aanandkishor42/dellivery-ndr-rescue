@@ -201,6 +201,7 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
           language: null,
           customerHash,
           existingAddress: ndr.address,
+          attemptedAt: ndr.attempted_at ?? null,
           openingText: "",
         });
         await deps.repo.markConversationOptedOut({
@@ -234,6 +235,7 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
         language: opening.language,
         customerHash,
         existingAddress: ndr.address,
+        attemptedAt: ndr.attempted_at ?? null,
         openingText: opening.text,
         openingLanguage: opening.language,
       });
