@@ -32,6 +32,7 @@ Health check: `GET http://localhost:3000/healthz` (checks DB; returns 503 if DB 
 - `TMS_BASE_URL`
 - `TMS_RATE_LIMIT_PER_MIN`
 - `TMS_KEY_ENCRYPTION_SECRET` (required, 32+ characters; set in `render.yaml` as `sync: false`)
+- `OPT_OUT_HASH_SECRET` (required, 32+ characters; used for durable opt-out hashing)
 - `EVAL_HOOKS_ENABLED`
 - `LLM_PROVIDER` (`gemini`)
 - `LLM_MODEL` (primary model name, from your environment; no hard-coded default)
@@ -39,8 +40,25 @@ Health check: `GET http://localhost:3000/healthz` (checks DB; returns 503 if DB 
 - `GEMINI_API_KEY` (required only for live LLM calls / replay; not required by `npm run migrate` or `npm test`)
 - `LOG_LEVEL`
 - `REMINDER_DELAY_MINUTES_DEFAULT`
+- `REMINDER_DELAY_SECONDS_OVERRIDE` (optional, test override)
+- `NDR_POLL_TENANT_API_KEY` (optional, P4 poller; never commit a real value)
+- `NDR_POLL_INTERVAL_SECONDS`
+- `NDR_WEBHOOK_SECRET` (optional; required for `/api/ndr/webhook`)
+- `OPS_USERNAME` (optional; P6 ops console enablement)
+- `OPS_PASSWORD` (optional; P6 ops console enablement)
+- `OPS_SESSION_SECRET` (optional, 32+ chars; P6 ops console enablement)
+- `LLM_PRICE_INPUT_PER_M` (optional, INR per million input tokens for ops metrics)
+- `LLM_PRICE_OUTPUT_PER_M` (optional, INR per million output tokens for ops metrics)
 
 See `.env.example` for placeholder structure only.
+
+P6 ops console is enabled only when `OPS_USERNAME`, `OPS_PASSWORD`, and `OPS_SESSION_SECRET` are all set. If any are missing, `/ops` and `/api/ops/*` return 404 and the server still starts normally. Never commit real credential values.
+
+## P6 Ops console and customer chat demo
+
+- **Ops console (`/ops`)**: open `http://localhost:3000/ops` (or the deployed URL `/ops`). Login uses `OPS_USERNAME` / `OPS_PASSWORD`; the server sets a signed httpOnly session cookie using `OPS_SESSION_SECRET`. When those env vars are not all set, `/ops` and `/api/ops/*` return 404 and the server still starts.
+- **Customer chat demo (`/chat`)**: open `http://localhost:3000/chat` (or `/chat` on the deployed URL). Click "Create demo session" to create a sandbox TMS tenant on the server (the TMS API key stays server-side and is never sent to the browser), pick an open NDR by reason code/language, then chat. The browser calls `/api/chat/*` endpoints which reuse the same agent/writeback code as the eval endpoints.
+- **Build/deploy**: `npm run build` builds the server and the `web/` Vite app into `web/dist`; Fastify serves `web/dist` in the same Render service. `render.yaml` build command installs/builds `web/` too.
 
 ## Eval hook endpoints
 

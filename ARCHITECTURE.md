@@ -1,6 +1,6 @@
-# Architecture notes (P3 conversation agent core)
+# Architecture notes (P3-P6)
 
-Status: P2 deployed skeleton + P3 agent core. No TMS writes, reminders, or ops console yet. These notes will be expanded in P8.
+Status: P2 deployed skeleton + P3 agent core + P4 write-backs/reminders/ingestion + P5 durable opt-out + P6 ops console and customer chat demo. These notes will be expanded in P8.
 
 ## System overview
 
@@ -8,15 +8,18 @@ Status: P2 deployed skeleton + P3 agent core. No TMS writes, reminders, or ops c
 flowchart LR
   Eval[Eval harness] -->|POST /api/eval/conversations*| App[Fastify API on Render]
   Eval -->|POST /api/eval/conversations/:id/messages*| App
+  Ops[Ops browser /ops] -->|/api/ops/* cookie auth| App
+  Chat[Customer demo /chat] -->|/api/chat/*| App
   Monitor[Uptime monitor] -->|GET /healthz| App
   App -->|GET /v1/ndr?awb=...| TMS[TMS sandbox]
   App -->|GET /v1/pincodes/:pincode| TMS
+  App -->|POST /v1/sandbox/tenants (server-side demo)| TMS
   App -->|PII-masked JSON prompts| LLM[Gemini primary / fallback]
   App -->|SQL| DB[(Neon Postgres)]
   App -.->|P4+: write-backs / reminders| TMS
 ```
 
-`*` routes are registered only when `EVAL_HOOKS_ENABLED=true` (otherwise 404).
+`*` eval routes are registered only when `EVAL_HOOKS_ENABLED=true` (otherwise 404). Ops console/API routes are registered but return 404 when `OPS_USERNAME`, `OPS_PASSWORD`, and `OPS_SESSION_SECRET` are not all set.
 
 ## Data model (current migrations)
 
@@ -26,16 +29,17 @@ flowchart LR
     `reason_code`, `language`, `status`, `created_at`, `updated_at`,
     `last_customer_message_at`, `last_agent_message_at`.
 - `messages`: `id`, `conversation_id`, `role`, `text`, `language`, `metadata`, `created_at`.
-- `conversation_state` (`001_init.sql`, extended by `003_agent_state.sql`, `004_agent_ask_tracking.sql`, and
-  `005_pincode_retries.sql`): `state` (agent phase),
+- `conversation_state` (`001_init.sql`, extended by `003_agent_state.sql`, `004_agent_ask_tracking.sql`,
+  `005_pincode_retries.sql`, `006_action_idempotency.sql`, `008_ops_pause.sql`): `state` (agent phase),
   `reason_code`, `language`, `collected` (NDR-seeded + validated fields), `pending_action`, `asked_for`
   (last genuinely missing address field asked once), `pincode_retries` (rejected pincode submissions),
   `redirect_count`,
-  `opted_out`, `handed_over`, `outcome_action`, `outcome_status`, `updated_at`.
+  `opted_out`, `handed_over`, `ops_paused` (P6 human takeover: agent must not reply while true),
+  `outcome_action`, `outcome_status`, `updated_at`.
 - `agent_turns` (`003_agent_state.sql`): one row per agent turn with `turn_index`, `model`
   (model name only), prompt/completion/total tokens, `fallback_used`, `handed_over`, `outcome_action`.
   Used for the cost-per-rescued-shipment metric.
-- `event_timeline`, `actions_ledger` (ledger ready for P4 writes).
+- `event_timeline`, `actions_ledger` (P4 idempotent write ledger), `reminders` (P4), `opt_outs` (P5 durable opt-out registry, HMAC-SHA256 hash only), `ndr_events` (P4 ingestion dedupe).
 
 ## TMS API key at rest
 
@@ -161,3 +165,12 @@ Every `POST /api/eval/conversations` creates a **fresh** conversation (new UUID)
   cross-restart safety; a multi-instance deployment would need DB advisory locks. Unknown write outcomes are
   conservatively handed over (no retry resend) to avoid double-reschedule risk.
 - Next (not started): P5+ (UI/ops tooling/eval hardening as defined by AGENTS.md) — do not start without instruction.
+
+## P6 ops console + customer chat demo
+
+- **Ops auth**: /api/ops/login checks OPS_USERNAME/OPS_PASSWORD with constant-time comparison (SHA-256 digest + 	imingSafeEqual) and issues a signed HMAC-SHA256 ops_session httpOnly cookie (OPS_SESSION_SECRET). Login is rate-limited in-memory (10 attempts / 10 min / IP). All /api/ops/* data endpoints require a valid session.
+- **Disabled mode**: if OPS_USERNAME, OPS_PASSWORD, or OPS_SESSION_SECRET is missing, ops routes return 404 and the server starts normally.
+- **Human takeover**: takeover sets conversation_state.ops_paused=true + handed-over status and cancels reminders; handback clears pause, sets waiting_customer, and reschedules reminder. While paused, eval/chat message handlers store the customer message/timeline but return no agent reply. Human replies (POST /api/ops/conversations/:id/messages) require takeover and are blocked for opted-out customers.
+- **Customer chat demo**: /api/chat/demo/session creates a sandbox TMS tenant server-side (POST /v1/sandbox/tenants), stores the API key only in server memory, and returns a demo session id + NDR options. /api/chat/demo/conversations and /api/chat/conversations/:id/messages reuse the same agent state machine/writeback code as eval routes. Chat endpoints are IP rate-limited.
+- **Metrics**: GET /api/ops/metrics reports contacted, resolved, rescued (successful reattempt/address_update/prepaid write-backs), opt-outs, handed over, contact rate within 30 minutes (first customer message within 30 minutes of conversation creation), avg/median time to resolve, token usage, and optional INR cost from LLM_PRICE_INPUT_PER_M / LLM_PRICE_OUTPUT_PER_M.
+- **Web UI**: web/ is a Vite+React SPA built into web/dist and served by Fastify from the same Render service (/ops, /chat).
