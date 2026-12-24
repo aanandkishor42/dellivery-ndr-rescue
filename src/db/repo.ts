@@ -84,6 +84,7 @@ export type AgentStateRecord = {
   redirectCount: number;
   optedOut: boolean;
   handedOver: boolean;
+  opsPaused?: boolean;
   outcomeAction?: string | null;
   outcomeStatus?: string | null;
   writebackStatus?: string | null;
@@ -100,6 +101,36 @@ export type AgentTurnUsageRecord = {
   fallbackUsed: boolean;
   handedOver: boolean;
   outcomeAction: string;
+};
+
+export type ConversationListFilters = {
+  status?: string;
+  reasonCode?: string;
+  language?: string;
+  brand?: string;
+  dateFrom?: string; // ISO
+  dateTo?: string; // ISO
+  limit?: number;
+};
+
+export type ConversationListItem = ConversationRecord & {
+  lastMessageAt?: string | null;
+  lastMessageText?: string | null;
+};
+
+export type OpsMetrics = {
+  contacted: number;
+  resolved: number;
+  rescuedCount: number;
+  rescuedPct: number;
+  optOuts: number;
+  handedOver: number;
+  contactRateWithin30MinPct: number;
+  avgTimeToResolveMinutes: number | null;
+  medianTimeToResolveMinutes: number | null;
+  tokenUsage: { promptTokens: number; completionTokens: number; totalTokens: number };
+  costPerRescuedShipmentInr: number | null;
+  totalCostInr: number | null;
 };
 
 export interface ConversationRepo {
@@ -125,6 +156,7 @@ export interface ConversationRepo {
   insertActionLedgerPending(input: UpsertActionLedgerInput): Promise<ActionLedgerRecord>;
   updateActionLedger(input: UpsertActionLedgerInput): Promise<ActionLedgerRecord>;
   resetActionLedgerForRetry(input: UpsertActionLedgerInput): Promise<ActionLedgerRecord>;
+  listActionLedger(conversationId: string): Promise<ActionLedgerRecord[]>;
 
   markConversationResolved(input: { conversationId: string; tenantKey: string; resolvedAt: string }): Promise<void>;
   markConversationHandedOver(input: { conversationId: string; tenantKey: string; reason: string }): Promise<void>;
@@ -136,6 +168,11 @@ export interface ConversationRepo {
   markReminderSent(id: number, sentAt: string): Promise<void>;
 
   ingestNdrEvent(input: NdrIngestInput): Promise<{ inserted: boolean }>;
+
+  // P6: ops console
+  listConversations(filters: ConversationListFilters): Promise<ConversationListItem[]>;
+  setConversationOpsPaused(input: { conversationId: string; tenantKey?: string; paused: boolean; at: string }): Promise<ConversationRecord | null>;
+  getOpsMetrics(input: { dateFrom?: string; dateTo?: string; priceInputPerM?: number; priceOutputPerM?: number }): Promise<OpsMetrics>;
 }
 
 export interface HealthChecker {

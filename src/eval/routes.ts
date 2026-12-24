@@ -311,6 +311,17 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
 
         // Closed/resolved/handed-over conversations: polite reply, no LLM, no second write.
         if (isTerminalConversationStatus(conv.status)) {
+          // Ops takeover pause: store the customer message but do not reply (and never auto-reply as agent).
+          if (conv.status === "handed_over") {
+            const st = await deps.repo.getAgentState(id).catch(() => null);
+            if (st?.opsPaused) {
+              try {
+                await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
+                await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "customer_message", detail: { masked: safeTimelineTextMasked(text, {}), ops_paused: true } });
+              } catch { /* ignore */ }
+              return reply.code(200).send({ messages: [] });
+            }
+          }
           const replyText = alreadyHandledReply(language);
           try {
             await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
@@ -323,9 +334,11 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
           return reply.code(200).send({ messages: [{ text: replyText }] });
         }
 
+        let stateRecord;
         let state: AgentState;
         try {
-          state = stateFromRecord(await deps.repo.getAgentState(id), conv);
+          stateRecord = await deps.repo.getAgentState(id);
+          state = stateFromRecord(stateRecord, conv);
         } catch {
           return errorJson(reply, 500, "INTERNAL", "Could not load conversation state");
         }
@@ -338,6 +351,13 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
               try {
                 await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
                 await deps.repo.cancelReminder(id);
+              } catch { /* ignore */ }
+              return reply.code(200).send({ messages: [] });
+            }
+            if (stateRecord?.opsPaused) {
+              try {
+                await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
+                await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "customer_message", detail: { masked: safeTimelineTextMasked(text, {}), ops_paused: true } });
               } catch { /* ignore */ }
               return reply.code(200).send({ messages: [] });
             }

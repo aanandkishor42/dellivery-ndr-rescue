@@ -1,9 +1,9 @@
-services:
+﻿services:
   - type: web
     name: dellivery-ndr-rescue
     runtime: node
     plan: free
-    buildCommand: npm install --include=dev && npm run build
+    buildCommand: npm install --include=dev && npm --prefix web install --include=dev && npm run build
     startCommand: npm run migrate && npm run start
     healthCheckPath: /healthz
     envVars:
@@ -37,3 +37,13 @@ services:
         value: info
       - key: REMINDER_DELAY_MINUTES_DEFAULT
         value: "30"
+      - key: OPS_USERNAME
+        sync: false
+      - key: OPS_PASSWORD
+        sync: false
+      - key: OPS_SESSION_SECRET
+        sync: false
+      - key: LLM_PRICE_INPUT_PER_M
+        sync: false
+      - key: LLM_PRICE_OUTPUT_PER_M
+        sync: false

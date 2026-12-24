@@ -1,10 +1,17 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import fastifyStatic from "@fastify/static";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { Env } from "./env.js";
+import { opsEnabled } from "./env.js";
 import { PgRepo } from "./db/pgRepo.js";
 import type { ConversationRepo, HealthChecker } from "./db/repo.js";
 import { TmsClientRegistry } from "./tms/registry.js";
 import { registerEvalRoutes } from "./eval/routes.js";
+import { registerOpsRoutes } from "./ops/routes.js";
+import { registerChatRoutes } from "./chat/routes.js";
 import { maskSecretsInError } from "./lib/crypto.js";
 import { createAgentDeps } from "./agent/factory.js";
 import type { AgentDeps } from "./agent/stateMachine.js";
@@ -108,7 +115,44 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       info: (obj, msg) => app.log.info(obj as object, msg),
     });
 
+  // P3/P4 eval hooks (kept unchanged)
   registerEvalRoutes(app, { tmsRegistry, repo, env, agentDeps, now: options.now });
+  // P6 ops console (disabled => 404)
+  registerOpsRoutes(app, { repo, env, now: options.now });
+  // P6 customer chat demo (reuses same agent code)
+  registerChatRoutes(app, { tmsRegistry, repo, env, agentDeps, now: options.now });
+
+  // Serve built web UI (web/dist) when present.
+  const webDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../web/dist");
+  if (fs.existsSync(webDist)) {
+    const indexHtml = path.join(webDist, "index.html");
+    app.register(fastifyStatic, { root: webDist, prefix: "/", wildcard: false });
+    app.get("/chat", async (_req, reply) => reply.type("text/html").send(fs.readFileSync(indexHtml)));
+    app.get("/chat/*", async (_req, reply) => reply.type("text/html").send(fs.readFileSync(indexHtml)));
+    if (opsEnabled(env)) {
+      app.get("/ops", async (_req, reply) => reply.type("text/html").send(fs.readFileSync(indexHtml)));
+      app.get("/ops/*", async (_req, reply) => reply.type("text/html").send(fs.readFileSync(indexHtml)));
+    }
+    app.setNotFoundHandler((req, reply) => {
+      const url = req.url || "";
+      if (url.startsWith("/api/")) {
+        return reply.code(404).send({ error: { code: "NOT_FOUND", message: "Not found" } });
+      }
+      if (url === "/ops" || url.startsWith("/ops/")) {
+        if (!opsEnabled(env)) return reply.code(404).send({ error: { code: "NOT_FOUND", message: "Not found" } });
+        return reply.type("text/html").send(fs.readFileSync(indexHtml));
+      }
+      if (url === "/chat" || url.startsWith("/chat/")) {
+        return reply.type("text/html").send(fs.readFileSync(indexHtml));
+      }
+      return reply.code(404).send({ error: { code: "NOT_FOUND", message: "Not found" } });
+    });
+  } else {
+    // Even without web build, keep /ops disabled behavior consistent.
+    if (!opsEnabled(env)) {
+      // opsRoutes already registered 404s
+    }
+  }
 
   if (options.startWorkers) {
     const reminder = startReminderWorker({

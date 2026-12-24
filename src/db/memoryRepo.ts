@@ -67,6 +67,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       redirectCount: 0,
       optedOut: false,
       handedOver: false,
+      opsPaused: false,
     });
     if (input.openingText) {
       this.messages.push({
@@ -132,17 +133,22 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
   }
 
   async saveAgentTurn(state: AgentStateRecord, usage: AgentTurnUsageRecord): Promise<void> {
-    this.agentStates.set(state.conversationId, { ...state });
+    const prev = this.agentStates.get(state.conversationId);
+    this.agentStates.set(state.conversationId, { ...prev, ...state, opsPaused: state.opsPaused ?? prev?.opsPaused ?? false });
     this.agentTurns.push({ ...usage, outcomeAction: usage.outcomeAction ?? "none" });
     const conv = this.conversations.get(state.conversationId);
     if (conv) {
       // Preserve terminal resolved/closed/opted_out statuses set by writeback/reminder flows.
       if (conv.status !== "resolved" && conv.status !== "closed" && conv.status !== "opted_out") {
-        conv.status = state.optedOut || state.state === "closed_abuse"
-          ? "closed"
-          : state.handedOver
-            ? "handed_over"
-            : "awaiting_customer";
+        if (state.opsPaused) {
+          conv.status = "handed_over";
+        } else {
+          conv.status = state.optedOut || state.state === "closed_abuse"
+            ? "closed"
+            : state.handedOver
+              ? "handed_over"
+              : "awaiting_customer";
+        }
       }
     }
   }
@@ -246,6 +252,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     if (state) {
       state.handedOver = true;
       state.state = "handed_over";
+      state.opsPaused = false;
     }
   }
 
@@ -398,4 +405,97 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     });
     return { inserted: true };
   }
+  async listActionLedger(conversationId: string): Promise<any[]> {
+    return [...this.actions.values()].filter((a) => a.conversationId === conversationId);
+  }
+
+  async listConversations(filters: any): Promise<any[]> {
+    let rows = [...this.conversations.values()];
+    if (filters.status) {
+      if (filters.status === 'active') rows = rows.filter((c) => !['resolved','closed','opted_out','handed_over','ops_followup'].includes(c.status));
+      else rows = rows.filter((c) => c.status === filters.status);
+    }
+    if (filters.reasonCode) rows = rows.filter((c) => c.reasonCode === filters.reasonCode);
+    if (filters.language) rows = rows.filter((c) => c.language === filters.language);
+    if (filters.brand) rows = rows.filter((c) => c.brand === filters.brand);
+    if (filters.dateFrom) rows = rows.filter((c) => c.createdAt >= filters.dateFrom);
+    if (filters.dateTo) rows = rows.filter((c) => c.createdAt <= filters.dateTo);
+    rows.sort((a,b)=> (b.createdAt.localeCompare(a.createdAt)));
+    const limit = Math.min(Number(filters.limit ?? 200), 500);
+    rows = rows.slice(0, limit);
+    return rows.map((c) => {
+      const msgs = this.messages.filter((m)=>m.conversationId===c.id);
+      const last = msgs[msgs.length-1];
+      return { ...c, lastMessageAt: last?.createdAt ?? null, lastMessageText: last?.text ?? null };
+    });
+  }
+
+  async setConversationOpsPaused(input: { conversationId: string; tenantKey?: string; paused: boolean; at: string }): Promise<any> {
+    const conv = this.conversations.get(input.conversationId);
+    if (!conv) return null;
+    if (input.tenantKey && conv.tenantKey !== input.tenantKey) return null;
+    const state = this.agentStates.get(input.conversationId);
+    if (state) {
+      state.opsPaused = input.paused;
+      state.handedOver = input.paused ? true : false;
+      if (input.paused) state.state = 'handed_over';
+      else if (state.state === 'handed_over') state.state = 'collecting';
+    }
+    if (input.paused) {
+      conv.status = 'handed_over';
+      await this.cancelReminder(conv.id);
+    } else {
+      if (conv.status === 'handed_over') conv.status = 'awaiting_customer';
+      if (conv.status === 'awaiting_customer' || conv.status === 'open') {
+        const dueAt = new Date(new Date(input.at).getTime() + 30*60*1000).toISOString();
+        await this.scheduleReminder({ conversationId: conv.id, tenantKey: conv.tenantKey, awb: conv.awb, dueAt });
+      }
+    }
+    return conv;
+  }
+
+  async getOpsMetrics(input: { dateFrom?: string; dateTo?: string; priceInputPerM?: number; priceOutputPerM?: number }): Promise<any> {
+    const inRange = (iso: string) => (!input.dateFrom || iso >= input.dateFrom) && (!input.dateTo || iso <= input.dateTo);
+    const convs = [...this.conversations.values()].filter((c)=>inRange(c.createdAt));
+    const convIds = new Set(convs.map(c=>c.id));
+    const contacted = convs.filter((c)=> this.messages.some(m=>m.conversationId===c.id && m.role==='customer')).length;
+    const resolved = convs.filter((c)=>c.status==='resolved').length;
+    const optOuts = convs.filter((c)=>c.status==='opted_out').length;
+    const handedOver = convs.filter((c)=>c.status==='handed_over').length;
+    const rescuedActions = [...this.actions.values()].filter((a)=> convIds.has(a.conversationId) && a.status==='succeeded' && ['reattempt','address_update','prepaid'].includes(a.actionType));
+    const rescuedConversations = new Set(rescuedActions.map(a=>a.conversationId));
+    const rescuedCount = rescuedConversations.size;
+    const rescuedPct = contacted > 0 ? (rescuedCount / contacted) * 100 : 0;
+    let within30Denom = 0;
+    let within30Num = 0;
+    for (const c of convs) {
+      within30Denom += 1;
+      const firstCustomer = this.messages.filter(m=>m.conversationId===c.id && m.role==='customer').sort((a,b)=>a.createdAt.localeCompare(b.createdAt))[0];
+      if (firstCustomer) {
+        const diffMin = (new Date(firstCustomer.createdAt).getTime() - new Date(c.createdAt).getTime()) / 60000;
+        if (diffMin <= 30) within30Num += 1;
+      }
+    }
+    const contactRateWithin30MinPct = within30Denom > 0 ? (within30Num / within30Denom) * 100 : 0;
+    const resolveMins = [];
+    for (const c of convs) {
+      if (c.status === 'resolved' && c.resolvedAt) {
+        const mins = (new Date(c.resolvedAt).getTime() - new Date(c.createdAt).getTime()) / 60000;
+        if (Number.isFinite(mins) && mins >= 0) resolveMins.push(mins);
+      }
+    }
+    const avgTimeToResolveMinutes = resolveMins.length ? resolveMins.reduce((a,b)=>a+b,0)/resolveMins.length : null;
+    const sorted = [...resolveMins].sort((a,b)=>a-b);
+    const medianTimeToResolveMinutes = sorted.length ? (sorted.length%2===1 ? sorted[(sorted.length-1)/2] : (sorted[sorted.length/2-1]+sorted[sorted.length/2])/2) : null;
+    const turns = this.agentTurns.filter((t)=> convIds.has(t.conversationId));
+    const tokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    for (const t of turns) { tokenUsage.promptTokens += t.promptTokens||0; tokenUsage.completionTokens += t.completionTokens||0; tokenUsage.totalTokens += t.totalTokens||0; }
+    const priceIn = input.priceInputPerM;
+    const priceOut = input.priceOutputPerM;
+    const hasPricing = typeof priceIn === 'number' && typeof priceOut === 'number';
+    const totalCostInr = hasPricing ? (tokenUsage.promptTokens/1_000_000)*priceIn + (tokenUsage.completionTokens/1_000_000)*priceOut : null;
+    const costPerRescuedShipmentInr = (hasPricing && rescuedCount>0 && totalCostInr !== null) ? (totalCostInr / rescuedCount) : null;
+    return { contacted, resolved, rescuedCount, rescuedPct, optOuts, handedOver, contactRateWithin30MinPct, avgTimeToResolveMinutes, medianTimeToResolveMinutes, tokenUsage, costPerRescuedShipmentInr, totalCostInr };
+  }
+
 }

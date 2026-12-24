@@ -7,6 +7,7 @@ import type {
   RtoRequest,
   TmsCallLog,
   TmsErrorBody,
+  TmsNdrItem,
   TmsNdrListResponse,
   TmsPincode,
   TmsShipment,
@@ -109,6 +110,16 @@ export class TmsClient {
     this.random = options.random ?? Math.random;
     this.now = options.now ?? (() => new Date());
     this.logger = options.logger;
+  }
+
+  // --- Sandbox helpers ---
+
+  async createSandboxTenant(name: string): Promise<{ tenant_id: string; api_key: string; ndr_events?: number }> {
+    return this.requestJson("POST", TMS_PATHS.tenants, { name });
+  }
+
+  async createSandboxNdr(body: Record<string, unknown>): Promise<TmsNdrItem> {
+    return this.requestJson("POST", TMS_PATHS.sandboxNdr, body);
   }
 
   // --- Read APIs ---

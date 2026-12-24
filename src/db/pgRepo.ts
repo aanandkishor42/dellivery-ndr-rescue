@@ -179,7 +179,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
   async getAgentState(conversationId: string): Promise<AgentStateRecord | null> {
     const res = await this.pool.query(
       `SELECT conversation_id, state, reason_code, language, collected, pending_action, asked_for,
-              pincode_retries, redirect_count, opted_out, handed_over, outcome_action, outcome_status,
+              pincode_retries, redirect_count, opted_out, handed_over, ops_paused, outcome_action, outcome_status,
               writeback_status, last_action_type, last_action_idempotency_key
        FROM conversation_state WHERE conversation_id = $1`,
       [conversationId],
@@ -199,6 +199,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       redirectCount: Number(row.redirect_count ?? 0),
       optedOut: Boolean(row.opted_out),
       handedOver: Boolean(row.handed_over),
+      opsPaused: Boolean(row.ops_paused),
       outcomeAction: (row.outcome_action as string | null) ?? null,
       outcomeStatus: (row.outcome_status as string | null) ?? null,
       writebackStatus: (row.writeback_status as string | null) ?? null,
@@ -215,9 +216,9 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       await client.query(
         `INSERT INTO conversation_state
           (conversation_id, state, reason_code, language, collected, pending_action, asked_for,
-           pincode_retries, redirect_count, opted_out, handed_over, outcome_action, outcome_status,
+           pincode_retries, redirect_count, opted_out, handed_over, ops_paused, outcome_action, outcome_status,
            writeback_status, last_action_type, last_action_idempotency_key, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
          ON CONFLICT (conversation_id) DO UPDATE SET
            state = EXCLUDED.state,
            reason_code = EXCLUDED.reason_code,
@@ -229,6 +230,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
            redirect_count = EXCLUDED.redirect_count,
            opted_out = EXCLUDED.opted_out,
            handed_over = EXCLUDED.handed_over,
+           ops_paused = EXCLUDED.ops_paused,
            outcome_action = EXCLUDED.outcome_action,
            outcome_status = EXCLUDED.outcome_status,
            writeback_status = EXCLUDED.writeback_status,
@@ -247,6 +249,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
           state.redirectCount,
           state.optedOut,
           state.handedOver,
+          Boolean(state.opsPaused),
           state.outcomeAction ?? null,
           state.outcomeStatus ?? null,
           state.writebackStatus ?? null,
@@ -284,11 +287,13 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       const current = await client.query(`SELECT status FROM conversations WHERE id = $1`, [state.conversationId]);
       const currentStatus = String(current.rows[0]?.status ?? "");
       if (currentStatus !== "resolved" && currentStatus !== "closed" && currentStatus !== "opted_out") {
-        const conversationStatus = state.optedOut || state.state === "closed_abuse"
-          ? "closed"
-          : state.handedOver
-            ? "handed_over"
-            : "awaiting_customer";
+        const conversationStatus = state.opsPaused
+          ? "handed_over"
+          : state.optedOut || state.state === "closed_abuse"
+            ? "closed"
+            : state.handedOver
+              ? "handed_over"
+              : "awaiting_customer";
         await client.query(
           `UPDATE conversations SET status = $2, updated_at = $3 WHERE id = $1`,
           [state.conversationId, conversationStatus, now],
@@ -396,7 +401,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
   async markConversationHandedOver(input: { conversationId: string; tenantKey: string; reason: string }): Promise<void> {
     const now = new Date().toISOString();
     await this.pool.query(`UPDATE conversations SET status='handed_over', updated_at=$3 WHERE id=$1 AND tenant_key=$2`, [input.conversationId, input.tenantKey, now]);
-    await this.pool.query(`UPDATE conversation_state SET handed_over=true, state='handed_over', updated_at=$2 WHERE conversation_id=$1`, [input.conversationId, now]);
+    await this.pool.query(`UPDATE conversation_state SET handed_over=true, ops_paused=false, state='handed_over', updated_at=$2 WHERE conversation_id=$1`, [input.conversationId, now]);
     await this.appendTimelineEvent({ tenantKey: input.tenantKey, conversationId: input.conversationId, awb: (await this.getConversation(input.conversationId, input.tenantKey))?.awb ?? '', eventType: 'takeover', detail: { reason: input.reason } });
   }
 
@@ -577,6 +582,115 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     }
     return { inserted: false };
   }
+  async listActionLedger(conversationId: string): Promise<any[]> {
+    const res = await this.pool.query(`SELECT * FROM actions_ledger WHERE conversation_id=$1 ORDER BY created_at ASC`, [conversationId]);
+    return res.rows.map((r: any) => mapAction(r as Record<string, unknown>));
+  }
+
+  async listConversations(filters: any): Promise<any[]> {
+    const params: any[] = [];
+    const where: string[] = [];
+    if (filters.status) {
+      if (filters.status === 'active') {
+        where.push(`c.status NOT IN ('resolved','closed','opted_out','handed_over','ops_followup')`);
+      } else {
+        params.push(filters.status);
+        where.push(`c.status = ${params.length}`);
+      }
+    }
+    if (filters.reasonCode) { params.push(filters.reasonCode); where.push(`c.reason_code = ${params.length}`); }
+    if (filters.language) { params.push(filters.language); where.push(`c.language = ${params.length}`); }
+    if (filters.brand) { params.push(filters.brand); where.push(`c.brand = ${params.length}`); }
+    if (filters.dateFrom) { params.push(filters.dateFrom); where.push(`c.created_at >= ${params.length}`); }
+    if (filters.dateTo) { params.push(filters.dateTo); where.push(`c.created_at <= ${params.length}`); }
+    const limit = Math.min(Number(filters.limit ?? 200), 500);
+    params.push(limit);
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const res = await this.pool.query(
+      `SELECT c.id, c.tenant_key, c.awb, c.ndr_id, c.brand, c.reason_code, c.language, c.customer_hash, c.status, c.created_at, c.resolved_at,
+              (SELECT m.created_at FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
+              (SELECT m.text FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_text
+         FROM conversations c
+         ${whereSql}
+         ORDER BY c.created_at DESC
+         LIMIT ${params.length}`,
+      params,
+    );
+    return res.rows.map((r: any) => ({
+      ...mapConversation(r as Record<string, unknown>),
+      lastMessageAt: r.last_message_at ? new Date(String(r.last_message_at)).toISOString() : null,
+      lastMessageText: r.last_message_text ? String(r.last_message_text) : null,
+    }));
+  }
+
+  async setConversationOpsPaused(input: { conversationId: string; tenantKey?: string; paused: boolean; at: string }): Promise<any> {
+    const conv = await this.getConversation(input.conversationId, input.tenantKey);
+    if (!conv) return null;
+    const now = input.at;
+    if (input.paused) {
+      await this.pool.query(`UPDATE conversations SET status='handed_over', updated_at=$2 WHERE id=$1`, [conv.id, now]);
+      await this.pool.query(`UPDATE conversation_state SET ops_paused=true, handed_over=true, state='handed_over', updated_at=$2 WHERE conversation_id=$1`, [conv.id, now]);
+      await this.cancelReminder(conv.id);
+    } else {
+      await this.pool.query(`UPDATE conversations SET status='awaiting_customer', updated_at=$2 WHERE id=$1 AND status='handed_over'`, [conv.id, now]);
+      await this.pool.query(`UPDATE conversation_state SET ops_paused=false, handed_over=false, state='collecting', updated_at=$2 WHERE conversation_id=$1`, [conv.id, now]);
+      const dueAt = new Date(new Date(now).getTime() + 30*60*1000).toISOString();
+      await this.scheduleReminder({ conversationId: conv.id, tenantKey: conv.tenantKey, awb: conv.awb, dueAt });
+    }
+    return await this.getConversation(conv.id, conv.tenantKey);
+  }
+
+  async getOpsMetrics(input: { dateFrom?: string; dateTo?: string; priceInputPerM?: number; priceOutputPerM?: number }): Promise<any> {
+    const params: any[] = [];
+    const where: string[] = [];
+    if (input.dateFrom) { params.push(input.dateFrom); where.push(`c.created_at >= ${params.length}`); }
+    if (input.dateTo) { params.push(input.dateTo); where.push(`c.created_at <= ${params.length}`); }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const convsRes = await this.pool.query(
+      `SELECT c.id, c.tenant_key, c.awb, c.ndr_id, c.status, c.created_at, c.resolved_at
+         FROM conversations c ${whereSql}`, params);
+    const convs = convsRes.rows as any[];
+    const ids = convs.map(c=>c.id);
+    const contactedRes = ids.length ? await this.pool.query(`SELECT DISTINCT conversation_id FROM messages WHERE role='customer' AND conversation_id = ANY($1::text[])`, [ids]) : { rows: [] as any[] };
+    const contactedSet = new Set((contactedRes.rows as any[]).map(r=>String(r.conversation_id)));
+    const contacted = contactedSet.size;
+    const resolved = convs.filter(c=>c.status==='resolved').length;
+    const optOuts = convs.filter(c=>c.status==='opted_out').length;
+    const handedOver = convs.filter(c=>c.status==='handed_over').length;
+    const rescuedRes = ids.length ? await this.pool.query(
+      `SELECT DISTINCT conversation_id FROM actions_ledger WHERE conversation_id = ANY($1::text[]) AND status='succeeded' AND action_type IN ('reattempt','address_update','prepaid')`, [ids]) : { rows: [] as any[] };
+    const rescuedCount = (rescuedRes.rows as any[]).length;
+    const rescuedPct = contacted > 0 ? (rescuedCount / contacted) * 100 : 0;
+    // contact within 30 minutes of conversation start (created_at). (Spec states "within 30 minutes of attempted_at"; attempted_at not stored on conversation, so we use conversation.created_at as start-of-contact window.)
+    let within30Num = 0;
+    for (const c of convs) {
+      if (!contactedSet.has(String(c.id))) continue;
+      const firstRes = await this.pool.query(`SELECT created_at FROM messages WHERE conversation_id=$1 AND role='customer' ORDER BY id ASC LIMIT 1`, [c.id]);
+      const first = firstRes.rows[0]?.created_at;
+      if (first) {
+        const diffMin = (new Date(String(first)).getTime() - new Date(String(c.created_at)).getTime()) / 60000;
+        if (diffMin <= 30) within30Num += 1;
+      }
+    }
+    const contactRateWithin30MinPct = convs.length > 0 ? (within30Num / convs.length) * 100 : 0;
+    const resolveMins: number[] = [];
+    for (const c of convs) {
+      if (c.status === 'resolved' && c.resolved_at) {
+        const mins = (new Date(String(c.resolved_at)).getTime() - new Date(String(c.created_at)).getTime()) / 60000;
+        if (Number.isFinite(mins) && mins >= 0) resolveMins.push(mins);
+      }
+    }
+    const avgTimeToResolveMinutes = resolveMins.length ? resolveMins.reduce((a,b)=>a+b,0)/resolveMins.length : null;
+    const sorted = [...resolveMins].sort((a,b)=>a-b);
+    const medianTimeToResolveMinutes = sorted.length ? (sorted.length%2===1 ? sorted[(sorted.length-1)/2] : (sorted[sorted.length/2-1]+sorted[sorted.length/2])/2) : null;
+    const usageRes = ids.length ? await this.pool.query(`SELECT COALESCE(SUM(prompt_tokens),0) as pt, COALESCE(SUM(completion_tokens),0) as ct, COALESCE(SUM(total_tokens),0) as tt FROM agent_turns WHERE conversation_id = ANY($1::text[])`, [ids]) : { rows: [{pt:0,ct:0,tt:0}] as any[] };
+    const tokenUsage = { promptTokens: Number((usageRes.rows[0] as any)?.pt ?? 0), completionTokens: Number((usageRes.rows[0] as any)?.ct ?? 0), totalTokens: Number((usageRes.rows[0] as any)?.tt ?? 0) };
+    const hasPricing = typeof input.priceInputPerM === 'number' && typeof input.priceOutputPerM === 'number';
+    const totalCostInr = hasPricing ? (tokenUsage.promptTokens/1_000_000)*input.priceInputPerM! + (tokenUsage.completionTokens/1_000_000)*input.priceOutputPerM! : null;
+    const costPerRescuedShipmentInr = hasPricing && rescuedCount>0 ? (totalCostInr!/rescuedCount) : null;
+    return { contacted, resolved, rescuedCount, rescuedPct, optOuts, handedOver, contactRateWithin30MinPct, avgTimeToResolveMinutes, medianTimeToResolveMinutes, tokenUsage, costPerRescuedShipmentInr, totalCostInr };
+  }
+
 }
 
 function mapAction(row: Record<string, unknown>): any {

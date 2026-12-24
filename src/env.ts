@@ -1,4 +1,4 @@
-import { z } from "zod";
+﻿import { z } from "zod";
 
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3000),
@@ -29,6 +29,15 @@ const envSchema = z.object({
   NDR_POLL_INTERVAL_SECONDS: z.coerce.number().int().positive().default(60),
   // Webhook auth: shared secret header (x-ndr-webhook-secret). Endpoint refuses when unset.
   NDR_WEBHOOK_SECRET: z.string().min(1).optional(),
+
+  // P6 ops console (optional): all three must be set to enable /ops and /api/ops/*.
+  OPS_USERNAME: z.string().min(1).optional(),
+  OPS_PASSWORD: z.string().min(1).optional(),
+  OPS_SESSION_SECRET: z.string().min(32).optional(),
+
+  // P6 metrics pricing (optional, INR per million tokens).
+  LLM_PRICE_INPUT_PER_M: z.coerce.number().nonnegative().optional(),
+  LLM_PRICE_OUTPUT_PER_M: z.coerce.number().nonnegative().optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;
@@ -43,4 +52,8 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
     throw new Error(`Invalid environment configuration: ${issues}`);
   }
   return parsed.data;
+}
+
+export function opsEnabled(env: Env): boolean {
+  return Boolean(env.OPS_USERNAME && env.OPS_PASSWORD && env.OPS_SESSION_SECRET);
 }
