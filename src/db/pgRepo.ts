@@ -4,6 +4,7 @@ import type {
   AgentStateRecord,
   AgentTurnUsageRecord,
   AppendMessageInput,
+  ConversationListFilters,
   ConversationRecord,
   ConversationRepo,
   CreateConversationInput,
@@ -12,9 +13,35 @@ import type {
   OptOutRecord,
   RegisterOptOutInput,
 } from "./repo.js";
-import { seedCollectedFromAddress } from "./repo.js";
+import {
+  ACTIVE_EXCLUDED_STATUSES,
+  CONVERSATION_STATUSES,
+  normalizeListLimit,
+  seedCollectedFromAddress,
+} from "./repo.js";
 
 const { Pool } = pg;
+
+/**
+ * Every dynamic SQL value is appended here and its $n placeholder is returned,
+ * so placeholder numbering can never drift from the bound parameter array.
+ * SQL identifiers come only from fixed allow-lists below (or the regex-validated schema).
+ */
+function createParams() {
+  const values: unknown[] = [];
+  return {
+    values,
+    add(value: unknown): string {
+      values.push(value);
+      return `$${values.length}`;
+    },
+  };
+}
+
+const LAST_MESSAGE_COLUMNS = {
+  customer: "last_customer_message_at",
+  agent: "last_agent_message_at",
+} as const;
 
 export type PgRepoOptions = {
   connectionString: string;
@@ -154,7 +181,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       ],
     );
 
-    const col = input.role === "customer" ? "last_customer_message_at" : "last_agent_message_at";
+    const col = input.role === "customer" ? LAST_MESSAGE_COLUMNS.customer : LAST_MESSAGE_COLUMNS.agent;
     await this.pool.query(`UPDATE conversations SET ${col} = $2, updated_at = $2 WHERE id = $1`, [
       input.conversationId,
       now,
@@ -587,25 +614,26 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     return res.rows.map((r: any) => mapAction(r as Record<string, unknown>));
   }
 
-  async listConversations(filters: any): Promise<any[]> {
-    const params: any[] = [];
+  async listConversations(filters: ConversationListFilters): Promise<any[]> {
+    const params = createParams();
     const where: string[] = [];
     if (filters.status) {
-      if (filters.status === 'active') {
-        where.push(`c.status NOT IN ('resolved','closed','opted_out','handed_over','ops_followup')`);
+      if (filters.status === "active") {
+        const placeholders = [...ACTIVE_EXCLUDED_STATUSES].map((s) => params.add(s));
+        where.push(`c.status NOT IN (${placeholders.join(", ")})`);
+      } else if (CONVERSATION_STATUSES.has(filters.status)) {
+        where.push(`c.status = ${params.add(filters.status)}`);
       } else {
-        params.push(filters.status);
-        where.push(`c.status = ${params.length}`);
+        return []; // unknown status: no rows (matches InMemoryRepo)
       }
     }
-    if (filters.reasonCode) { params.push(filters.reasonCode); where.push(`c.reason_code = ${params.length}`); }
-    if (filters.language) { params.push(filters.language); where.push(`c.language = ${params.length}`); }
-    if (filters.brand) { params.push(filters.brand); where.push(`c.brand = ${params.length}`); }
-    if (filters.dateFrom) { params.push(filters.dateFrom); where.push(`c.created_at >= ${params.length}`); }
-    if (filters.dateTo) { params.push(filters.dateTo); where.push(`c.created_at <= ${params.length}`); }
-    const limit = Math.min(Number(filters.limit ?? 200), 500);
-    params.push(limit);
-    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    if (filters.reasonCode) where.push(`c.reason_code = ${params.add(filters.reasonCode)}`);
+    if (filters.language) where.push(`c.language = ${params.add(filters.language)}`);
+    if (filters.brand) where.push(`c.brand = ${params.add(filters.brand)}`);
+    if (filters.dateFrom) where.push(`c.created_at >= ${params.add(filters.dateFrom)}`);
+    if (filters.dateTo) where.push(`c.created_at <= ${params.add(filters.dateTo)}`);
+    const limitPlaceholder = params.add(normalizeListLimit(filters.limit));
+    const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const res = await this.pool.query(
       `SELECT c.id, c.tenant_key, c.awb, c.ndr_id, c.brand, c.reason_code, c.language, c.customer_hash, c.status, c.created_at, c.resolved_at,
               (SELECT m.created_at FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
@@ -613,8 +641,8 @@ export class PgRepo implements ConversationRepo, HealthChecker {
          FROM conversations c
          ${whereSql}
          ORDER BY c.created_at DESC
-         LIMIT ${params.length}`,
-      params,
+         LIMIT ${limitPlaceholder}`,
+      params.values,
     );
     return res.rows.map((r: any) => ({
       ...mapConversation(r as Record<string, unknown>),
@@ -641,14 +669,14 @@ export class PgRepo implements ConversationRepo, HealthChecker {
   }
 
   async getOpsMetrics(input: { dateFrom?: string; dateTo?: string; priceInputPerM?: number; priceOutputPerM?: number }): Promise<any> {
-    const params: any[] = [];
+    const params = createParams();
     const where: string[] = [];
-    if (input.dateFrom) { params.push(input.dateFrom); where.push(`c.created_at >= ${params.length}`); }
-    if (input.dateTo) { params.push(input.dateTo); where.push(`c.created_at <= ${params.length}`); }
-    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    if (input.dateFrom) where.push(`c.created_at >= ${params.add(input.dateFrom)}`);
+    if (input.dateTo) where.push(`c.created_at <= ${params.add(input.dateTo)}`);
+    const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const convsRes = await this.pool.query(
       `SELECT c.id, c.tenant_key, c.awb, c.ndr_id, c.status, c.created_at, c.resolved_at
-         FROM conversations c ${whereSql}`, params);
+         FROM conversations c ${whereSql}`, params.values);
     const convs = convsRes.rows as any[];
     const ids = convs.map(c=>c.id);
     const contactedRes = ids.length ? await this.pool.query(`SELECT DISTINCT conversation_id FROM messages WHERE role='customer' AND conversation_id = ANY($1::text[])`, [ids]) : { rows: [] as any[] };

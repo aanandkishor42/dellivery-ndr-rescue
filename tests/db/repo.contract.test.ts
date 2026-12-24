@@ -269,6 +269,89 @@ function defineRepoContract(
       expect(aRow?.lastMessageText).toBe("hello");
     });
 
+    it("listConversations: every filter combination, date range, empty result, limit and injection-safe values", async () => {
+      const beforeFixture = await repo.listConversations({ limit: 500 });
+      const tag = `LC-${Date.now()}`;
+      const brandA = `BrandA-${tag}`;
+      const brandB = `BrandB-${tag}`;
+      const reasonA = `REASON_A_${tag}`;
+      const reasonB = `REASON_B_${tag}`;
+      const base = {
+        tenantKey: "tenant-1",
+        tmsKeyEncrypted: "enc-test",
+        ndrId: null,
+        customerHash: null,
+        openingText: "hi",
+        openingLanguage: "en",
+      };
+      const c1 = await repo.createConversation({ ...base, awb: `AWB-${tag}-1`, brand: brandA, reasonCode: reasonA, language: "fr" });
+      const c2 = await repo.createConversation({ ...base, awb: `AWB-${tag}-2`, brand: brandA, reasonCode: reasonA, language: "en" });
+      const c3 = await repo.createConversation({ ...base, awb: `AWB-${tag}-3`, brand: brandA, reasonCode: reasonB, language: "fr" });
+      const c4 = await repo.createConversation({ ...base, awb: `AWB-${tag}-4`, brand: brandB, reasonCode: reasonA, language: "hi" });
+      await repo.appendMessage({ conversationId: c1.id, tenantKey: c1.tenantKey, role: "customer", text: "hello filter", language: "fr" });
+      await repo.markConversationResolved({ conversationId: c2.id, tenantKey: c2.tenantKey, resolvedAt: new Date().toISOString() });
+      await repo.markConversationHandedOver({ conversationId: c3.id, tenantKey: c3.tenantKey, reason: "test" });
+
+      const fixture = [c1, c2, c3, c4];
+      const earliest = fixture.reduce((min, c) => (c.createdAt < min ? c.createdAt : min), fixture[0]!.createdAt);
+      const dateFrom = new Date(Date.parse(earliest) - 60_000).toISOString();
+      const dateTo = new Date(Date.now() + 60_000).toISOString();
+
+      function expected(filters: any): string[] {
+        const rows = [...beforeFixture, ...fixture].filter((c) => {
+          if (filters.status === "active") {
+            if (["resolved", "closed", "opted_out", "handed_over", "ops_followup"].includes(c.status)) return false;
+          } else if (filters.status && c.status !== filters.status) return false;
+          if (filters.reasonCode && c.reasonCode !== filters.reasonCode) return false;
+          if (filters.language && c.language !== filters.language) return false;
+          if (filters.brand && c.brand !== filters.brand) return false;
+          if (filters.dateFrom && c.createdAt < filters.dateFrom) return false;
+          if (filters.dateTo && c.createdAt > filters.dateTo) return false;
+          return true;
+        });
+        rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        const limit = Number(filters.limit ?? 200);
+        return rows.slice(0, Math.max(0, Math.min(Math.floor(limit), 500))).map((c) => c.id);
+      }
+
+      const combos: any[] = [];
+      for (const status of [undefined, "active", "awaiting_customer", "resolved", "handed_over"]) {
+        for (const reasonCode of [undefined, reasonA, reasonB]) {
+          for (const language of [undefined, "fr", "en", "hi"]) {
+            for (const brand of [undefined, brandA, brandB]) {
+              // {} (no filter) is checked separately; expected() only knows this fixture.
+              if (status || reasonCode || language || brand) {
+                combos.push({ status, reasonCode, language, brand });
+              }
+            }
+          }
+        }
+      }
+      combos.push(
+        { dateFrom },
+        { dateTo },
+        { dateFrom, dateTo },
+        { dateFrom, dateTo, status: "awaiting_customer", reasonCode: reasonA, language: "fr", brand: brandA, limit: 10 },
+        { dateFrom, dateTo, limit: 1 },
+        { dateFrom, dateTo, limit: 2 },
+        { dateFrom: dateTo, dateTo: dateFrom }, // empty date range
+        { brand: `NO_SUCH_BRAND_${tag}` }, // empty result
+        { status: "' OR 1=1 --" }, // unknown status / injection attempt
+        { brand: "'; DROP TABLE conversations; --" },
+        { reasonCode: "x' OR '1'='1" },
+      );
+
+      for (const filters of combos) {
+        const rows = await repo.listConversations(filters);
+        expect(rows.map((r) => r.id), JSON.stringify(filters)).toEqual(expected(filters));
+      }
+
+      const all = await repo.listConversations({ limit: 500 });
+      expect(all.find((r) => r.id === c1.id)?.lastMessageText).toBe("hello filter");
+      expect(all.find((r) => r.id === c1.id)?.lastMessageAt).toBeTruthy();
+      expect(all.every((r) => ["open", "awaiting_customer", "handed_over", "closed", "resolved", "ops_followup", "opted_out"].includes(r.status))).toBe(true);
+    }, 60_000);
+
     it("sets ops pause takeover and handback and lists ledger actions", async () => {
       const conv = await seed("AWB-OPS1");
       await repo.saveAgentTurn(

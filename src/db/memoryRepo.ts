@@ -17,7 +17,12 @@ import type {
   TimelineEventInput,
   UpsertActionLedgerInput,
 } from "./repo.js";
-import { seedCollectedFromAddress } from "./repo.js";
+import {
+  ACTIVE_EXCLUDED_STATUSES,
+  CONVERSATION_STATUSES,
+  normalizeListLimit,
+  seedCollectedFromAddress,
+} from "./repo.js";
 
 export class InMemoryRepo implements ConversationRepo, HealthChecker {
   readonly conversations = new Map<string, ConversationRecord & { resolvedAt?: string | null }>();
@@ -412,8 +417,9 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
   async listConversations(filters: any): Promise<any[]> {
     let rows = [...this.conversations.values()];
     if (filters.status) {
-      if (filters.status === 'active') rows = rows.filter((c) => !['resolved','closed','opted_out','handed_over','ops_followup'].includes(c.status));
-      else rows = rows.filter((c) => c.status === filters.status);
+      if (filters.status === "active") rows = rows.filter((c) => !ACTIVE_EXCLUDED_STATUSES.has(c.status));
+      else if (CONVERSATION_STATUSES.has(filters.status)) rows = rows.filter((c) => c.status === filters.status);
+      else return []; // unknown status: no rows (matches PgRepo)
     }
     if (filters.reasonCode) rows = rows.filter((c) => c.reasonCode === filters.reasonCode);
     if (filters.language) rows = rows.filter((c) => c.language === filters.language);
@@ -421,8 +427,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     if (filters.dateFrom) rows = rows.filter((c) => c.createdAt >= filters.dateFrom);
     if (filters.dateTo) rows = rows.filter((c) => c.createdAt <= filters.dateTo);
     rows.sort((a,b)=> (b.createdAt.localeCompare(a.createdAt)));
-    const limit = Math.min(Number(filters.limit ?? 200), 500);
-    rows = rows.slice(0, limit);
+    rows = rows.slice(0, normalizeListLimit(filters.limit));
     return rows.map((c) => {
       const msgs = this.messages.filter((m)=>m.conversationId===c.id);
       const last = msgs[msgs.length-1];

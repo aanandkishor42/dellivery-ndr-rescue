@@ -113,6 +113,31 @@ export type ConversationListFilters = {
   limit?: number;
 };
 
+// Fixed allow-lists shared by both repositories so filter semantics never diverge.
+export const CONVERSATION_STATUSES = new Set<string>([
+  "open",
+  "awaiting_customer",
+  "handed_over",
+  "closed",
+  "resolved",
+  "ops_followup",
+  "opted_out",
+]);
+
+export const ACTIVE_EXCLUDED_STATUSES = new Set<string>([
+  "resolved",
+  "closed",
+  "opted_out",
+  "handed_over",
+  "ops_followup",
+]);
+
+export function normalizeListLimit(raw: unknown): number {
+  const n = Number(raw ?? 200);
+  if (!Number.isFinite(n)) return 200;
+  return Math.max(0, Math.min(Math.floor(n), 500));
+}
+
 export type ConversationListItem = ConversationRecord & {
   lastMessageAt?: string | null;
   lastMessageText?: string | null;
