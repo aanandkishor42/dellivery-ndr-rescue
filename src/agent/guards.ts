@@ -9,8 +9,10 @@ const OFF_TOPIC_RE =
   /\b(?:cricket|match|score|recommend a good phone|weather|movie)\b|मैच|क्रिकेट|खेल|மேட்ச்|கிரிக்கெட்|accha phone|achha phone|good phone batao/i;
 const PROMISE_REQUEST_RE =
   /\b(?:discount|refund|compensation|cashback|offer)\b|छूट|रिफंड|मुआवज़ा|தள்ளுபடி|பணம் திருப்பி|இழப்பீடு/i;
-const CONFIRM_RE =
-  /^(?:(?:yes|yeah|yep|haan|हाँ|हां|ஆம்|ok|okay|sahi hai|सही है|சரி|confirm|confirmed|correct)[,!.\s]*)+$/i;
+const CONFIRM_WORDS = new Set([
+  "yes", "yeah", "yep", "haan", "हाँ", "हां", "ஆம்", "ok", "okay",
+  "sahi", "hai", "सही", "है", "சரி", "confirm", "confirmed", "correct",
+]);
 const NOT_ORDERED_RE =
   /(?:never ordered|did not order|didn't order|order hi nahi kiya|ऑर्डर नहीं किया|ஆர்டர் செய்யவில்லை|not my order|maine order nahi)/i;
 const REFUSAL_RE =
@@ -44,7 +46,12 @@ export function detectDiscountOrRefundRequest(text: string): boolean {
 }
 
 export function detectConfirmation(text: string): boolean {
-  return CONFIRM_RE.test(text.trim());
+  const tokens = text.trim().split(/[\s,!.?\-]+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  for (const t of tokens) {
+    if (!CONFIRM_WORDS.has(t.toLowerCase()) && !CONFIRM_WORDS.has(t)) return false;
+  }
+  return true;
 }
 
 export function detectNotOrdered(text: string): boolean {

@@ -159,13 +159,31 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
   },
 };
 
-const SHORT_ACK_RE =
-  /^(?:(?:yes|yeah|yep|yup|ok|okay|okie|sure|fine|correct|right|confirm|confirmed|haan|han|ha|ji|hmm|hm|acha|accha|theek|thik|sahi|bilkul|k|kk|no|nope|nah|nahi|na|mat|cancel|stop|thanks|thank you|thx|dhanyavad|shukriya|seri|sari|aamam|aama|illai|illa|puriyala|please|pls|plz)[\s,!.\-?]*)+$/i;
+const SHORT_ACK_WORDS = new Set([
+  "yes", "yeah", "yep", "yup", "ok", "okay", "okie", "sure", "fine", "correct", "right",
+  "confirm", "confirmed", "haan", "han", "ha", "ji", "hmm", "hm", "acha", "accha", "theek",
+  "thik", "sahi", "bilkul", "k", "kk", "no", "nope", "nah", "nahi", "na", "mat", "cancel",
+  "stop", "thanks", "thx", "dhanyavad", "shukriya", "seri", "sari", "aamam", "aama",
+  "illai", "illa", "puriyala", "please", "pls", "plz", "hai",
+]);
 
 function isShortAck(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return true;
-  if (SHORT_ACK_RE.test(trimmed)) return true;
+  // Linear token check (no backtracking-prone regex): split on whitespace/punctuation.
+  const tokens = trimmed.toLowerCase().split(/[\s,!.?\-]+/).filter(Boolean);
+  if (tokens.length > 0) {
+    let allAck = true;
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (SHORT_ACK_WORDS.has(t)) continue;
+      // Handle "thank you" as a two-token phrase.
+      if (t === "thank" && tokens[i + 1] === "you") { i++; continue; }
+      allAck = false;
+      break;
+    }
+    if (allAck) return true;
+  }
   // Very short Latin-only replies (e.g. "yes", "ok") carry no reliable language signal.
   const letters = trimmed.replace(/[\s\p{P}\p{S}\d]/gu, "");
   return letters.length > 0 && letters.length <= 4 && !/[\u0900-\u097F\u0B80-\u0BFF]/.test(trimmed);
