@@ -9,10 +9,12 @@ const OFF_TOPIC_RE =
   /\b(?:cricket|match|score|recommend a good phone|weather|movie)\b|मैच|क्रिकेट|खेल|மேட்ச்|கிரிக்கெட்|accha phone|achha phone|good phone batao/i;
 const PROMISE_REQUEST_RE =
   /\b(?:discount|refund|compensation|cashback|offer)\b|छूट|रिफंड|मुआवज़ा|தள்ளுபடி|பணம் திருப்பி|இழப்பீடு/i;
-const CONFIRM_WORDS = new Set([
+// Exact alternatives of the original CONFIRM_RE (order irrelevant for language equivalence).
+// "sahi hai" and "सही है" are the only multi-word confirmations.
+const CONFIRM_ALTERNATIVES = [
   "yes", "yeah", "yep", "haan", "हाँ", "हां", "ஆம்", "ok", "okay",
-  "sahi", "hai", "सही", "है", "சரி", "confirm", "confirmed", "correct",
-]);
+  "sahi hai", "सही है", "சரி", "confirm", "confirmed", "correct",
+];
 const NOT_ORDERED_RE =
   /(?:never ordered|did not order|didn't order|order hi nahi kiya|ऑर्डर नहीं किया|ஆர்டர் செய்யவில்லை|not my order|maine order nahi)/i;
 const REFUSAL_RE =
@@ -46,12 +48,28 @@ export function detectDiscountOrRefundRequest(text: string): boolean {
 }
 
 export function detectConfirmation(text: string): boolean {
-  const tokens = text.trim().split(/[\s,!.?\-]+/).filter(Boolean);
-  if (tokens.length === 0) return false;
-  for (const t of tokens) {
-    if (!CONFIRM_WORDS.has(t.toLowerCase()) && !CONFIRM_WORDS.has(t)) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  // Old accepted language: only these characters can appear (so '?' or '-' means not a confirmation).
+  if (/[^a-zA-Z\u0900-\u097F\u0B80-\u0BFF\s,!.]/.test(trimmed)) return false;
+  const s = trimmed.toLowerCase();
+  const n = s.length;
+  // Linear DP over the original grammar: (word [,!.\s]*)+, with no leading separators.
+  // Avoids the nested-quantifier catastrophic backtracking of the original regex.
+  const reachable = new Uint8Array(n + 1);
+  reachable[0] = 1;
+  for (let i = 0; i <= n; i++) {
+    if (!reachable[i]) continue;
+    if (i === n) return true;
+    for (const word of CONFIRM_ALTERNATIVES) {
+      if (!s.startsWith(word, i)) continue;
+      let j = i + word.length;
+      reachable[j] = 1;
+      // Only whitespace, ',' , '!' and '.' may follow a word (including trailing).
+      while (j < n && /[\s,!.]/.test(s[j])) { j++; reachable[j] = 1; }
+    }
   }
-  return true;
+  return false;
 }
 
 export function detectNotOrdered(text: string): boolean {
