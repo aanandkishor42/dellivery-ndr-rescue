@@ -10,6 +10,7 @@ export type TemplateSet = {
   fallback: string;
   askReattempt: string;
   askAddress: string;
+  askAddressBeforeReattempt: (date: string, slot: string) => string;
   askPincode: string;
   askField: (field: AddressField) => string;
   reattemptConfirm: (date: string, slot: string) => string;
@@ -32,6 +33,8 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
     fallback: "Thank you for your message. Could you tell me your preferred delivery day (today to next 3 days, not Sunday) and slot (morning, afternoon, or evening)?",
     askReattempt: "Please share one preferred day (today to next 3 days, not Sunday) and slot (morning, afternoon, or evening).",
     askAddress: "Please share your full address with house/flat number, landmark, city, and 6-digit pincode.",
+    askAddressBeforeReattempt: (date, slot) =>
+      `I have noted ${date} (${slot}) for the reattempt. Before I confirm it, please share your corrected address with house/flat number, landmark, city, and 6-digit pincode — or explicitly confirm that the address on file is correct.`,
     askPincode: "That pincode doesn't look right. Please share a valid 6-digit serviceable pincode.",
     askField: (field) =>
       field === "pincode"
@@ -66,6 +69,8 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
     fallback: "Aapka message mil gaya. Delivery ke liye kaunsa din (aaj se agle 3 din, Sunday nahi) aur slot (morning/afternoon/evening) sahi rahega?",
     askReattempt: "Kripya ek din (aaj se agle 3 din, Sunday nahi) aur slot (morning/afternoon/evening) batayein.",
     askAddress: "Kripya poora address bhejiye: house/flat number, landmark, city aur 6-digit pincode.",
+    askAddressBeforeReattempt: (date, slot) =>
+      `Maine ${date} (${slot}) reattempt ke liye note kar liya hai. Confirm karne se pehle kripya sahi address bhejiye: house/flat number, landmark, city aur 6-digit pincode — ya clearly batayein ki file wala address sahi hai.`,
     askPincode: "Ye pincode sahi nahi lag raha. Kripya valid 6-digit serviceable pincode bhejiye.",
     askField: (field) =>
       field === "pincode"
@@ -100,6 +105,8 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
     fallback: "आपका संदेश मिल गया। डिलीवरी के लिए कौन-सा दिन (आज से अगले 3 दिन, रविवार नहीं) और स्लॉट (morning/afternoon/evening) सही रहेगा?",
     askReattempt: "कृपया एक दिन (आज से अगले 3 दिन, रविवार नहीं) और स्लॉट (morning/afternoon/evening) बताएं।",
     askAddress: "कृपया पूरा पता भेजें: घर/फ़्लैट नंबर, लैंडमार्क, शहर और 6-अंकों का पिनकोड।",
+    askAddressBeforeReattempt: (date, slot) =>
+      `मैंने री-अटेम्प्ट के लिए ${date} (${slot}) नोट कर लिया है। पुष्टि करने से पहले कृपया सही पता भेजें: घर/फ़्लैट नंबर, लैंडमार्क, शहर और 6-अंकों का पिनकोड — या स्पष्ट रूप से बताएं कि फ़ाइल में मौजूद पता सही है।`,
     askPincode: "यह पिनकोड सही नहीं लग रहा। कृपया मान्य 6-अंकों का सेवा योग्य पिनकोड भेजें।",
     askField: (field) =>
       field === "pincode"
@@ -134,6 +141,8 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
     fallback: "உங்கள் செய்தி கிடைத்தது. டெலிவரிக்கு எந்த நாள் (இன்று முதல் அடுத்த 3 நாட்கள், ஞாயிறு அல்ல) மற்றும் நேரம் (morning/afternoon/evening) சரியாக இருக்கும்?",
     askReattempt: "ஒரு நாள் (இன்று முதல் அடுத்த 3 நாட்கள், ஞாயிறு அல்ல) மற்றும் நேரம் (morning/afternoon/evening) சொல்லுங்கள்.",
     askAddress: "முழு முகவரியை அனுப்புங்கள்: வீடு/பிளாட் எண், அடையாள இடம், நகரம் மற்றும் 6 இலக்க பின்கோடு.",
+    askAddressBeforeReattempt: (date, slot) =>
+      `நான் ${date} (${slot}) மறுமுயற்சிக்காக குறித்துள்ளேன். உறுதிப்படுத்துவதற்கு முன், சரியான முகவரியை அனுப்புங்கள்: வீடு/பிளாட் எண், அடையாள இடம், நகரம் மற்றும் 6 இலக்க பின்கோடு — அல்லது கோப்பில் உள்ள முகவரி சரி என தெளிவாக உறுதிப்படுத்துங்கள்.`,
     askPincode: "இந்தப் பின்கோடு சரியாகத் தெரியவில்லை. சரியான 6 இலக்க சேவை கிடைக்கும் பின்கோடை அனுப்புங்கள்.",
     askField: (field) =>
       field === "pincode"
@@ -198,6 +207,9 @@ export function resolveReplyLanguage(
   if (/[\u0900-\u097F]/.test(customerText)) return "hi";
   // Short acknowledgements (yes/ok/haan/ji etc.) must not switch the established language.
   if (isShortAck(customerText)) return conversationLanguage;
+  // A substantive Roman-script message in a Devanagari conversation is answered in Hinglish
+  // (Roman script), not Devanagari.
+  if (conversationLanguage === "hi") return "hinglish";
   if (llmDetected === "en" || llmDetected === "hi" || llmDetected === "hinglish" || llmDetected === "ta") {
     return llmDetected;
   }

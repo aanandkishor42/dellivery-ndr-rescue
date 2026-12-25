@@ -22,7 +22,7 @@ import { tmsPincodeChecker } from "../agent/validators.js";
 import { maskForPrompt } from "../lib/piiPrompt.js";
 import { customerHashFromNdrItem } from "../lib/optOut.js";
 import { emptyUsage } from "../llm/types.js";
-import { executeWriteback, isTerminalConversationStatus, alreadyHandledReply } from "../writeback/execute.js";
+import { executeWriteback, isTerminalConversationStatus, alreadyHandledReply, honestUnknownReply } from "../writeback/execute.js";
 import type { Env } from "../env.js";
 
 type ChatDeps = {
@@ -309,7 +309,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
           }
         } catch {
           const errLang = normalizeLanguage(finalState.language ?? state.language ?? conv.language);
-          finalReply = errLang === "hi" || errLang === "hinglish" ? "Aapka request note kar liya gaya hai. Hamari team iski confirmation karegi." : errLang === "ta" ? "உங்கள் கோரிக்கை பதிவு செய்யப்பட்டது. எங்கள் குழு உறுதிப்படுத்தும்." : "Your request has been noted. Our team will confirm it shortly.";
+          finalReply = honestUnknownReply(errLang);
           finalState = { ...finalState, handedOver: true, phase: "handed_over" as AgentPhase };
           finalOutcome = { ...finalOutcome, status: "closed", needsHumanTakeover: true };
           writebackStatus = "unknown";

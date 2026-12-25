@@ -97,35 +97,35 @@ function maskTmsResponse(value: unknown): Record<string, unknown> {
   return out;
 }
 
-function honestUnknownReply(language: string): string {
-  if (language === "hi") return "Aapka request note kar liya gaya hai. Hamari team iski confirmation karegi.";
+export function honestUnknownReply(language: string): string {
+  if (language === "hi") return "आपका अनुरोध दर्ज कर लिया गया है। हमारी टीम इसकी पुष्टि करेगी।";
   if (language === "hinglish") return "Aapka request note kar liya gaya hai. Hamari team confirm karegi.";
   if (language === "ta") return "உங்கள் கோரிக்கை பதிவு செய்யப்பட்டது. எங்கள் குழு உறுதிப்படுத்தும்.";
   return "Your request has been noted. Our team will confirm it shortly.";
 }
 
-function successReply(actionType: string, language: string, paymentLink?: string | null): string {
+export function successReply(actionType: string, language: string, paymentLink?: string | null): string {
   if (actionType === "prepaid") {
+    if (language === "hi") return `आपके ऑर्डर को प्रीपेड में बदलने की पुष्टि हो गई है।${paymentLink ? ` भुगतान लिंक: ${paymentLink}` : ""}`;
     const link = paymentLink ? ` Payment link: ${paymentLink}` : "";
-    if (language === "hi") return `Prepaid switch confirm ho gaya hai.${link}`;
     if (language === "hinglish") return `Prepaid switch confirm ho gaya hai.${link}`;
     if (language === "ta") return `Prepaid மாற்றம் உறுதிப்படுத்தப்பட்டது.${link}`;
     return `Your prepaid switch is confirmed.${link}`;
   }
   if (actionType === "opt_out") {
-    if (language === "hi") return "Samajh gaya. Aapko is delivery ke baare mein aur koi message nahi bheja jayega.";
+    if (language === "hi") return "समझ गया। आपको इस डिलीवरी के बारे में और कोई संदेश नहीं भेजा जाएगा।";
     if (language === "hinglish") return "Samajh gaya. Aapko is delivery ke baare mein aur koi message nahi bheja jayega.";
     if (language === "ta") return "புரிந்தது. இந்த டெலிவரி குறித்து உங்களுக்கு மேலும் செய்திகள் அனுப்பப்படாது.";
     return "Understood. You will not receive any more messages from us about this delivery.";
   }
-  if (language === "hi") return "Aapka request confirm ho gaya hai.";
+  if (language === "hi") return "आपका अनुरोध पुष्टि हो गया है।";
   if (language === "hinglish") return "Aapka request confirm ho gaya hai.";
   if (language === "ta") return "உங்கள் கோரிக்கை உறுதிப்படுத்தப்பட்டது.";
   return "Your request has been confirmed.";
 }
 
 export function alreadyHandledReply(language: string): string {
-  if (language === "hi") return "Aapka request pehle hi handle ho chuka hai. Agar aur madad chahiye to hamari team se sampark karein.";
+  if (language === "hi") return "आपका अनुरोध पहले ही संभाला जा चुका है। यदि और सहायता चाहिए तो कृपया हमारी टीम से संपर्क करें।";
   if (language === "hinglish") return "Aapka request pehle hi handle ho chuka hai. Agar aur madad chahiye to hamari team se sampark karein.";
   if (language === "ta") return "உங்கள் கோரிக்கை ஏற்கனவே கையாளப்பட்டது. மேலும் உதவி தேவைப்பட்டால் எங்கள் குழுவை தொடர்புகொள்ளுங்கள்.";
   return "Your request has already been handled. If you need more help, our team can assist you.";

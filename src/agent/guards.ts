@@ -23,6 +23,9 @@ const PREPAID_RE =
   /(?:online pay|pay online|upi link|prepaid|ऑनलाइन|ஆன்லைன்|online bhugatan|prepaid switch)/i;
 const CORRECTION_RE =
   /^(?:sorry|maaf|माफ़|माफ|மன்னிக்கவும்|correction|actually|no,?\s*(?:it is|is)|nahi,?\s*\d{5,6})/i;
+// Explicit confirmation that the existing address on file is correct (not a bare "yes/haan").
+const ADDRESS_ON_FILE_CONFIRMATION_RE =
+  /(?:\b(?:same|existing|current|on[- ]file|file\s+wala)\s+(?:address|pata)\b|\b(?:address|pata)\s+(?:is\s+)?(?:correct|right|same|ok|sahi|theek|on\s+file)(?!\s+(?:not|nahi))\b|\bkeep\s+(?:the\s+)?(?:same|existing|current)\s+address\b|पता\s+(?:सही|ठीक|वैसा\s+ही|मौजूदा|जैसा\s+है|बदलना\s+नहीं)(?!\s+नहीं)|मौजूदा\s+पता\s+सही|கோப்பில்\s+உள்ள\s+முகவரி\s+சரி|அதே\s+முகவரி\s+சரி|முகவரி\s+சரி\s+என)/i;
 
 // Outbound guardrail: never promise money off or leak internal codes/technical text.
 const UNSAFE_PROMISE_RE =
@@ -86,6 +89,10 @@ export function detectPrepaidRequest(text: string): boolean {
 
 export function detectCorrection(text: string): boolean {
   return CORRECTION_RE.test(text.trim());
+}
+
+export function detectAddressOnFileConfirmation(text: string): boolean {
+  return ADDRESS_ON_FILE_CONFIRMATION_RE.test(text.trim());
 }
 
 export function guardOutbound(

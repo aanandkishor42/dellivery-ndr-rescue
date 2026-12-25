@@ -6,6 +6,7 @@ import { emptyUsage, type TokenUsage } from "../llm/types.js";
 import type { AgentLlmClient } from "./llmClient.js";
 import {
   detectAbuse,
+  detectAddressOnFileConfirmation,
   detectConfirmation,
   detectCorrection,
   detectDiscountOrRefundRequest,
@@ -452,6 +453,33 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
       ok: valid.ok,
       reason: valid.ok ? "validated" : valid.reason,
     };
+    if (state.reasonCode === "ADDRESS_ISSUE") {
+      // Sample conversations never resolve ADDRESS_ISSUE with a reattempt alone
+      // (55/70 gold rows are address_update with line1/landmark/pincode; 0 reattempt).
+      // Keep any valid day/slot, but require a corrected address or an explicit
+      // confirmation that the address on file is right before confirming or writing.
+      if (valid.ok) {
+        next.collected.date = valid.date;
+        next.collected.slot = valid.slot;
+      }
+      next.askedFor = null;
+      if (valid.ok && detectAddressOnFileConfirmation(customerText)) {
+        next.pendingAction = "reattempt";
+        next.phase = "awaiting_confirmation";
+        return finish(TEMPLATES[replyLanguage].reattemptConfirm(valid.date, valid.slot), "none", "awaiting_confirmation");
+      }
+      next.pendingAction = null;
+      next.phase = "collecting";
+      const savedDate = valid.ok ? valid.date : next.collected.date;
+      const savedSlot = valid.ok ? valid.slot : next.collected.slot;
+      return finish(
+        savedDate && savedSlot
+          ? TEMPLATES[replyLanguage].askAddressBeforeReattempt(savedDate, savedSlot)
+          : TEMPLATES[replyLanguage].askAddress,
+        "none",
+        "collecting",
+      );
+    }
     if (!valid.ok) {
       return finish(TEMPLATES[replyLanguage].askReattempt, "none", "collecting");
     }

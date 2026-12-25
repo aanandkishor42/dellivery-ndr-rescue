@@ -3,7 +3,7 @@ import type { SupportedLanguage } from "../conversations/opening.js";
 export function getReminderTemplate(language: SupportedLanguage): string {
   switch (language) {
     case "hi":
-      return "Namaste, aapke delivery request ke baare mein humein aapka jawab nahi mila. Agar aap abhi bhi madad chahte hain, to hamari team aapse follow-up karegi.";
+      return "नमस्ते, आपकी डिलीवरी के अनुरोध पर हमें आपका कोई जवाब नहीं मिला। यदि आप अभी भी सहायता चाहते हैं, तो हमारी टीम आपसे संपर्क करेगी।";
     case "hinglish":
       return "Namaste, aapke delivery request par humein aapka reply nahi mila. Agar aapko abhi bhi help chahiye, to hamari team aapse follow-up karegi.";
     case "ta":

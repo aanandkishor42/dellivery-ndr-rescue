@@ -21,7 +21,7 @@ import { tmsPincodeChecker } from "../agent/validators.js";
 import { maskForPrompt } from "../lib/piiPrompt.js";
 import { customerHashFromNdrItem } from "../lib/optOut.js";
 import { emptyUsage } from "../llm/types.js";
-import { executeWriteback, isTerminalConversationStatus, alreadyHandledReply } from "../writeback/execute.js";
+import { executeWriteback, isTerminalConversationStatus, alreadyHandledReply, honestUnknownReply } from "../writeback/execute.js";
 
 const startSchema = z.object({
   awb: z.string().min(1).max(64),
@@ -480,11 +480,7 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
           } catch {
             // Writeback threw unexpectedly - never claim success.
             const errLang = normalizeLanguage(finalState.language ?? state.language ?? conv.language);
-            finalReply = errLang === "hi" || errLang === "hinglish"
-              ? "Aapka request note kar liya gaya hai. Hamari team iski confirmation karegi."
-              : errLang === "ta"
-                ? "உங்கள் கோரிக்கை பதிவு செய்யப்பட்டது. எங்கள் குழு உறுதிப்படுத்தும்."
-                : "Your request has been noted. Our team will confirm it shortly.";
+            finalReply = honestUnknownReply(errLang);
             finalState = { ...finalState, handedOver: true, phase: "handed_over" as AgentPhase };
             finalOutcome = { ...finalOutcome, status: "closed", needsHumanTakeover: true };
             writebackStatus = "unknown";

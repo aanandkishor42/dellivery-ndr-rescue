@@ -10,6 +10,7 @@ import { FakeTmsServer } from "../helpers/fakeTms.js";
 
 const TEST_ENCRYPTION_SECRET = "test-only-encryption-secret-32chars";
 const NOW = new Date("2026-12-24T18:30:00Z"); // IST 2026-12-25, window 25-28
+const DEVANAGARI = /[\u0900-\u097F]/;
 
 function testEnv(baseUrl: string) {
   return loadEnv({
@@ -116,14 +117,16 @@ describe("chat route: language consistency", () => {
     const r1 = await app.inject({ method: "POST", url: `/api/chat/conversations/${convId}/messages`, payload: { text: "कल सुबह आ जाइए" } });
     expect(r1.statusCode).toBe(200);
     const t1 = replyText(r1);
-    expect(t1).not.toMatch(/Your delivery reattempt/i);
+    expect(t1).toContain("क्या मैं 2026-12-26 (morning) के लिए री-अटेम्प्ट की पुष्टि करूँ?");
+    expect(t1).toMatch(DEVANAGARI);
 
     // "haan" is a short Latin ack - must keep Hindi, not switch to English.
     const r2 = await app.inject({ method: "POST", url: `/api/chat/conversations/${convId}/messages`, payload: { text: "haan" } });
     expect(r2.statusCode).toBe(200);
     const t2 = replyText(r2);
     expect(t2).not.toMatch(/Your request has been confirmed/i);
-    expect(t2).toMatch(/confirm ho gaya|पुष्टि|request confirm/i);
+    expect(t2).toBe("आपका अनुरोध पुष्टि हो गया है।");
+    expect(t2).toMatch(DEVANAGARI);
 
     const reattemptCalls = fake.calls.filter((c) => c.method === "POST" && c.url.includes("/reattempt"));
     expect(reattemptCalls).toHaveLength(1);
@@ -132,7 +135,8 @@ describe("chat route: language consistency", () => {
     expect(r3.statusCode).toBe(200);
     const t3 = replyText(r3);
     expect(t3).not.toMatch(/already been handled/i);
-    expect(t3).toMatch(/pehle hi handle|मदद|टीम/i);
+    expect(t3).toBe("आपका अनुरोध पहले ही संभाला जा चुका है। यदि और सहायता चाहिए तो कृपया हमारी टीम से संपर्क करें।");
+    expect(t3).toMatch(DEVANAGARI);
   });
 
   it("Tamil: stays Tamil through confirm + writeback + already-handled; 'yes' does not switch", async () => {

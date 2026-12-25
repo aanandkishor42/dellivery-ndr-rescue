@@ -32,4 +32,14 @@ describe("resolveReplyLanguage", () => {
     // Script detection still wins.
     expect(resolveReplyLanguage("en", "नहीं चाहिए", "en")).toBe("hi");
   });
+
+  it("substantive Roman text in a Devanagari conversation switches to Hinglish", () => {
+    expect(resolveReplyLanguage("hi", "kal subah aa jao")).toBe("hinglish");
+    expect(resolveReplyLanguage("hi", "kal subah aa jao", "hi")).toBe("hinglish");
+    expect(resolveReplyLanguage("hi", "kal subah aa jao", "en")).toBe("hinglish");
+    expect(resolveReplyLanguage("hi", "कल सुबह आ जाइए", "hinglish")).toBe("hi");
+    // Short acks still keep the established language.
+    expect(resolveReplyLanguage("hi", "haan", "hinglish")).toBe("hi");
+    expect(resolveReplyLanguage("hinglish", "haan", "hi")).toBe("hinglish");
+  });
 });
