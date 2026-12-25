@@ -645,13 +645,15 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     if (filters.dateTo) where.push(`c.created_at <= ${params.add(filters.dateTo)}`);
     const limitPlaceholder = params.add(normalizeListLimit(filters.limit));
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    // Documented order (must match InMemoryRepo + contract test): most recent activity first =
+    // last_message_at desc (nulls last), then created_at desc, then id desc.
     const res = await this.pool.query(
       `SELECT c.id, c.tenant_key, c.awb, c.ndr_id, c.brand, c.reason_code, c.language, c.customer_hash, c.status, c.attempted_at, c.created_at, c.resolved_at,
               (SELECT m.created_at FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
               (SELECT m.text FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_text
          FROM conversations c
          ${whereSql}
-         ORDER BY c.created_at DESC
+         ORDER BY last_message_at DESC NULLS LAST, c.created_at DESC, c.id DESC
          LIMIT ${limitPlaceholder}`,
       params.values,
     );

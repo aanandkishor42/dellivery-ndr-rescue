@@ -249,7 +249,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     const conv = this.conversations.get(input.conversationId);
     if (!conv || conv.tenantKey !== input.tenantKey) return;
     conv.status = "resolved";
-    conv.resolvedAt = input.resolvedAt;
+    conv.resolvedAt = normalizeIso(input.resolvedAt) ?? input.resolvedAt;
   }
 
   async markConversationHandedOver(input: { conversationId: string; tenantKey: string; reason: string }): Promise<void> {
@@ -294,8 +294,9 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
   async markConversationOptedOut(input: { conversationId: string; tenantKey: string; at: string; source?: string }): Promise<void> {
     const conv = this.conversations.get(input.conversationId);
     if (!conv || conv.tenantKey !== input.tenantKey) return;
+    const at = normalizeIso(input.at) ?? input.at;
     conv.status = "opted_out";
-    conv.resolvedAt = input.at;
+    conv.resolvedAt = at;
     await this.cancelReminder(conv.id);
     const state = this.agentStates.get(input.conversationId);
     if (state) {
@@ -320,12 +321,13 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
   }
 
   async scheduleReminder(input: { conversationId: string; tenantKey: string; awb: string; dueAt: string }): Promise<void> {
+    const dueAt = normalizeIso(input.dueAt) ?? input.dueAt;
     const existing = this.reminders.get(input.conversationId);
     if (existing) {
       // Only one reminder may ever be sent. If already sent/cancelled, do not create another.
       if (existing.status === "sent") return;
       if (existing.status === "pending") {
-        existing.dueAt = input.dueAt; // reschedule pending reminder (customer replied)
+        existing.dueAt = dueAt; // reschedule pending reminder (customer replied)
         existing.awb = input.awb;
         return;
       }
@@ -336,7 +338,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
       conversationId: input.conversationId,
       tenantKey: input.tenantKey,
       awb: input.awb,
-      dueAt: input.dueAt,
+      dueAt,
       status: "pending",
       attempts: 0,
     });
@@ -394,7 +396,7 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     for (const r of this.reminders.values()) {
       if (r.id === id) {
         r.status = "sent";
-        r.sentAt = sentAt;
+        r.sentAt = normalizeIso(sentAt) ?? sentAt;
       }
     }
   }
@@ -438,13 +440,29 @@ export class InMemoryRepo implements ConversationRepo, HealthChecker {
     if (filters.brand) rows = rows.filter((c) => c.brand === filters.brand);
     if (filters.dateFrom) rows = rows.filter((c) => c.createdAt >= filters.dateFrom);
     if (filters.dateTo) rows = rows.filter((c) => c.createdAt <= filters.dateTo);
-    rows.sort((a,b)=> (b.createdAt.localeCompare(a.createdAt)));
-    rows = rows.slice(0, normalizeListLimit(filters.limit));
-    return rows.map((c) => {
-      const msgs = this.messages.filter((m)=>m.conversationId===c.id);
-      const last = msgs[msgs.length-1];
+
+    const withLast = rows.map((c) => {
+      const msgs = this.messages.filter((m) => m.conversationId === c.id);
+      const last = msgs[msgs.length - 1];
       return { ...c, lastMessageAt: last?.createdAt ?? null, lastMessageText: last?.text ?? null };
     });
+
+    // Documented order (must match PgRepo + contract test): most recent activity first =
+    // lastMessageAt desc (nulls last), then createdAt desc, then id desc.
+    withLast.sort((a, b) => {
+      const am = a.lastMessageAt ?? null;
+      const bm = b.lastMessageAt ?? null;
+      if (am !== bm) {
+        if (am === null) return 1;
+        if (bm === null) return -1;
+        if (am > bm) return -1;
+        if (am < bm) return 1;
+      }
+      if (a.createdAt !== b.createdAt) return b.createdAt.localeCompare(a.createdAt);
+      return b.id.localeCompare(a.id);
+    });
+
+    return withLast.slice(0, normalizeListLimit(filters.limit));
   }
 
   async setConversationOpsPaused(input: { conversationId: string; tenantKey?: string; paused: boolean; at: string }): Promise<any> {

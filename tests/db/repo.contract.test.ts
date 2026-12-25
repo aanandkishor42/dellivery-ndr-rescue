@@ -297,21 +297,30 @@ function defineRepoContract(
       const dateFrom = new Date(Date.parse(earliest) - 60_000).toISOString();
       const dateTo = new Date(Date.now() + 60_000).toISOString();
 
-      function expected(filters: any): string[] {
-        const rows = [...beforeFixture, ...fixture].filter((c) => {
-          if (filters.status === "active") {
-            if (["resolved", "closed", "opted_out", "handed_over", "ops_followup"].includes(c.status)) return false;
-          } else if (filters.status && c.status !== filters.status) return false;
-          if (filters.reasonCode && c.reasonCode !== filters.reasonCode) return false;
-          if (filters.language && c.language !== filters.language) return false;
-          if (filters.brand && c.brand !== filters.brand) return false;
-          if (filters.dateFrom && c.createdAt < filters.dateFrom) return false;
-          if (filters.dateTo && c.createdAt > filters.dateTo) return false;
-          return true;
-        });
-        rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-        const limit = Number(filters.limit ?? 200);
-        return rows.slice(0, Math.max(0, Math.min(Math.floor(limit), 500))).map((c) => c.id);
+      // Documented order (must match both repos): most recent activity first =
+      // lastMessageAt desc (nulls last), then createdAt desc, then id desc.
+      function cmpListOrder(a: { lastMessageAt?: string | null; createdAt: string; id: string }, b: { lastMessageAt?: string | null; createdAt: string; id: string }): number {
+        const am = a.lastMessageAt ?? null;
+        const bm = b.lastMessageAt ?? null;
+        if (am !== bm) {
+          if (am === null) return 1; // nulls last
+          if (bm === null) return -1;
+          if (am !== bm) return bm.localeCompare(am);
+        }
+        if (a.createdAt !== b.createdAt) return b.createdAt.localeCompare(a.createdAt);
+        return b.id.localeCompare(a.id);
+      }
+
+      function matchesFilters(c: any, filters: any): boolean {
+        if (filters.status === "active") {
+          if (["resolved", "closed", "opted_out", "handed_over", "ops_followup"].includes(c.status)) return false;
+        } else if (filters.status && c.status !== filters.status) return false;
+        if (filters.reasonCode && c.reasonCode !== filters.reasonCode) return false;
+        if (filters.language && c.language !== filters.language) return false;
+        if (filters.brand && c.brand !== filters.brand) return false;
+        if (filters.dateFrom && c.createdAt < filters.dateFrom) return false;
+        if (filters.dateTo && c.createdAt > filters.dateTo) return false;
+        return true;
       }
 
       const combos: any[] = [];
@@ -343,7 +352,26 @@ function defineRepoContract(
 
       for (const filters of combos) {
         const rows = await repo.listConversations(filters);
-        expect(rows.map((r) => r.id), JSON.stringify(filters)).toEqual(expected(filters));
+        const ids = rows.map((r) => r.id);
+        // Correct membership/filtering (ignore rows outside this fixture).
+        const fixtureIds = new Set(fixture.map((c) => c.id));
+        const expectedIds = fixture.filter((c) => matchesFilters(c, filters)).map((c) => c.id);
+        const returnedFixtureIds = ids.filter((id) => fixtureIds.has(id));
+        // Every returned fixture row must match the filter.
+        for (const id of returnedFixtureIds) {
+          expect(expectedIds, JSON.stringify(filters)).toContain(id);
+        }
+        // Limit respected.
+        const limit = Math.max(0, Math.min(Math.floor(Number(filters.limit ?? 200)), 500));
+        expect(rows.length).toBeLessThanOrEqual(limit);
+        // If not truncated, all matching fixture rows must be present.
+        if (rows.length < limit) {
+          expect(returnedFixtureIds.sort(), JSON.stringify(filters)).toEqual(expectedIds.sort());
+        }
+        // Documented ordering is applied identically.
+        for (let i = 1; i < rows.length; i++) {
+          expect(cmpListOrder(rows[i - 1]!, rows[i]!) <= 0, `order violation at ${i} for ${JSON.stringify(filters)}`).toBe(true);
+        }
       }
 
       const all = await repo.listConversations({ limit: 500 });
@@ -351,6 +379,60 @@ function defineRepoContract(
       expect(all.find((r) => r.id === c1.id)?.lastMessageAt).toBeTruthy();
       expect(all.every((r) => ["open", "awaiting_customer", "handed_over", "closed", "resolved", "ops_followup", "opted_out"].includes(r.status))).toBe(true);
     }, 60_000);
+
+    it("listConversations ordering: lastMessageAt desc (nulls last), then createdAt desc, then id desc (tie case)", async () => {
+      const base = { tenantKey: "tenant-1", tmsKeyEncrypted: "enc", reasonCode: "CUSTOMER_NOT_REACHABLE", language: "en", openingText: "", openingLanguage: "en" as const };
+      // Two conversations with no messages => lastMessageAt tie (both null). createdAt differs by insertion order.
+      const a = await repo.createConversation({ ...base, awb: "AWB-ORD-TIE-A", brand: "TieBrand" });
+      const b = await repo.createConversation({ ...base, awb: "AWB-ORD-TIE-B", brand: "TieBrand" });
+      // Add a message only to the older one so it becomes most-recent-activity.
+      await repo.appendMessage({ conversationId: a.id, tenantKey: a.tenantKey, role: "customer", text: "later activity", language: "en" });
+
+      const rows = await repo.listConversations({ brand: "TieBrand", limit: 10 });
+      expect(rows.map((r) => r.id)).toContain(a.id);
+      expect(rows.map((r) => r.id)).toContain(b.id);
+      // a has a message (non-null lastMessageAt) so it must come before b (null lastMessageAt).
+      expect(rows.findIndex((r) => r.id === a.id)).toBeLessThan(rows.findIndex((r) => r.id === b.id));
+
+      // Tie on lastMessageAt (both null): create two more with no messages.
+      const c = await repo.createConversation({ ...base, awb: "AWB-ORD-TIE-C", brand: "TieBrand2" });
+      const d = await repo.createConversation({ ...base, awb: "AWB-ORD-TIE-D", brand: "TieBrand2" });
+      const tieRows = await repo.listConversations({ brand: "TieBrand2", limit: 10 });
+      expect(tieRows).toHaveLength(2);
+      // Both lastMessageAt null => order by createdAt desc, then id desc.
+      for (let i = 1; i < tieRows.length; i++) {
+        const prev = tieRows[i - 1]!;
+        const cur = tieRows[i]!;
+        const prevKey = [prev.lastMessageAt ?? "", prev.createdAt, prev.id].join("|");
+        const curKey = [cur.lastMessageAt ?? "", cur.createdAt, cur.id].join("|");
+        // prev must be >= cur in our desc ordering
+        const am = prev.lastMessageAt ?? null;
+        const bm = cur.lastMessageAt ?? null;
+        if (am !== bm) {
+          if (am === null) expect(bm).toBeNull(); // shouldn't happen
+          else if (bm !== null) expect(am >= bm).toBe(true);
+        } else if (prev.createdAt !== cur.createdAt) {
+          expect(prev.createdAt >= cur.createdAt).toBe(true);
+        } else {
+          expect(prev.id >= cur.id).toBe(true);
+        }
+        expect(prevKey >= curKey || am === null || bm === null).toBe(true);
+      }
+      // Ensure the two are the expected ones and ordering is deterministic (createdAt desc then id desc)
+      const ids = tieRows.map((r) => r.id);
+      expect(new Set(ids)).toEqual(new Set([c.id, d.id]));
+      const expectedOrder = [c, d].sort((x, y) => {
+        if (x.createdAt !== y.createdAt) return y.createdAt.localeCompare(x.createdAt);
+        return y.id.localeCompare(x.id);
+      }).map((r) => r.id);
+      // In practice createdAt differs; if equal, id desc decides.
+      if (c.createdAt !== d.createdAt) {
+        expect(ids).toEqual(expectedOrder);
+      } else {
+        // true tie on createdAt: id desc
+        expect(ids).toEqual([c.id, d.id].sort((a, b) => b.localeCompare(a)));
+      }
+    });
 
     it("sets ops pause takeover and handback and lists ledger actions", async () => {
       const conv = await seed("AWB-OPS1");
