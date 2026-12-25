@@ -1,24 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Routes, Route, Link } from 'react-router-dom'
-
-async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-    ...opts,
-  })
-  const text = await res.text()
-  let data
-  try { data = text ? JSON.parse(text) : null } catch { data = { raw: text } }
-  if (!res.ok) {
-    const msg = data?.error?.message || data?.message || `Request failed (${res.status})`
-    const err = new Error(msg)
-    err.status = res.status
-    err.data = data
-    throw err
-  }
-  return data
-}
+import { api } from './api.js'
 
 function fmt(iso) {
   if (!iso) return '-'
