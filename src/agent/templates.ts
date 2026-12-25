@@ -207,11 +207,13 @@ export function resolveReplyLanguage(
   if (/[\u0900-\u097F]/.test(customerText)) return "hi";
   // Short acknowledgements (yes/ok/haan/ji etc.) must not switch the established language.
   if (isShortAck(customerText)) return conversationLanguage;
-  // A substantive Roman-script message in a Devanagari conversation is answered in Hinglish
-  // (Roman script), not Devanagari.
+  // A substantive Roman-script message: the reply must be in Roman script
+  // (Hinglish or English). Use the LLM-detected language when it is a Roman
+  // language; do not force Hinglish when the customer message is English.
+  if (llmDetected === "en" || llmDetected === "hinglish") return llmDetected;
+  // llmDetected says a script language (hi/ta) or nothing: the message is
+  // Roman, so fall back to the established default (Hinglish in a Devanagari
+  // conversation, otherwise the established language).
   if (conversationLanguage === "hi") return "hinglish";
-  if (llmDetected === "en" || llmDetected === "hi" || llmDetected === "hinglish" || llmDetected === "ta") {
-    return llmDetected;
-  }
   return conversationLanguage;
 }
