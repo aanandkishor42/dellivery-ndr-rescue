@@ -140,10 +140,39 @@ export function normalizeListLimit(raw: unknown): number {
   return Math.max(0, Math.min(Math.floor(n), 500));
 }
 
+/**
+ * Normalize a DB/JS timestamp to an ISO string with millisecond precision.
+ *
+ * IMPORTANT: node-postgres returns `timestamp(tz)` columns as JS Date objects.
+ * Do NOT do `String(date)` / `date.toString()` before parsing — JS Date#toString()
+ * drops milliseconds (e.g. "03:53:45 GMT..." -> .000Z). That breaks equality and
+ * makes ordering disagree with SQL. Always preserve milliseconds.
+ */
+export function toIsoTimestampOrNull(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? value.toISOString() : null;
+  }
+  if (typeof value === "string") {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  if (typeof value === "number") {
+    const d = new Date(value);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+  }
+  return null;
+}
+
+export function toIsoTimestamp(value: unknown): string {
+  const out = toIsoTimestampOrNull(value);
+  if (out === null) throw new Error("Invalid timestamp value");
+  return out;
+}
+
 export function normalizeIso(value: string | null | undefined): string | null {
-  if (!value) return null;
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  return toIsoTimestampOrNull(value);
 }
 
 export function median(values: number[]): number | null {

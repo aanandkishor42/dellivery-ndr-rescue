@@ -1,4 +1,4 @@
-import crypto from "node:crypto";
+﻿import crypto from "node:crypto";
 import pg from "pg";
 import type {
   AgentStateRecord,
@@ -20,6 +20,8 @@ import {
   normalizeIso,
   normalizeListLimit,
   seedCollectedFromAddress,
+  toIsoTimestamp,
+  toIsoTimestampOrNull,
 } from "./repo.js";
 
 const { Pool } = pg;
@@ -353,7 +355,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     const res = tenantKey
       ? await this.pool.query(`SELECT event_type, detail, created_at FROM event_timeline WHERE awb=$1 AND tenant_key=$2 ORDER BY id ASC`, [awb, tenantKey])
       : await this.pool.query(`SELECT event_type, detail, created_at FROM event_timeline WHERE awb=$1 ORDER BY id ASC`, [awb]);
-    return res.rows.map((r: any) => ({ eventType: String(r.event_type), detail: (r.detail as Record<string, unknown>) ?? {}, createdAt: new Date(String(r.created_at)).toISOString() }));
+    return res.rows.map((r: any) => ({ eventType: String(r.event_type), detail: (r.detail as Record<string, unknown>) ?? {}, createdAt: toIsoTimestamp(r.created_at) }));
   }
 
   async getActionLedger(conversationId: string, actionType: string): Promise<any> {
@@ -475,7 +477,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
       awb: (row.awb as string | null) ?? null,
       sourceConversationId: (row.source_conversation_id as string | null) ?? null,
       source: String(row.source),
-      createdAt: new Date(String(row.created_at)).toISOString(),
+      createdAt: toIsoTimestamp(row.created_at),
     };
   }
 
@@ -556,7 +558,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
           conversationId: String(row.conversation_id),
           tenantKey: String(row.tenant_key),
           awb: String(row.awb),
-          dueAt: new Date(String(row.due_at)).toISOString(),
+          dueAt: toIsoTimestamp(row.due_at),
           status: 'claimed',
           attempts: Number(row.attempts) + 1,
           language: row.language ?? 'en',
@@ -647,19 +649,21 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
     // Documented order (must match InMemoryRepo + contract test): most recent activity first =
     // last_message_at desc (nulls last), then created_at desc, then id desc.
+    // Truncate to milliseconds in ORDER BY so SQL ordering agrees with JS millisecond-precision
+    // ISO values we return (Postgres timestamps can carry microseconds).
     const res = await this.pool.query(
       `SELECT c.id, c.tenant_key, c.awb, c.ndr_id, c.brand, c.reason_code, c.language, c.customer_hash, c.status, c.attempted_at, c.created_at, c.resolved_at,
               (SELECT m.created_at FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
               (SELECT m.text FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_text
          FROM conversations c
          ${whereSql}
-         ORDER BY last_message_at DESC NULLS LAST, c.created_at DESC, c.id DESC
+         ORDER BY date_trunc('milliseconds', last_message_at) DESC NULLS LAST, date_trunc('milliseconds', c.created_at) DESC, c.id DESC
          LIMIT ${limitPlaceholder}`,
       params.values,
     );
     return res.rows.map((r: any) => ({
       ...mapConversation(r as Record<string, unknown>),
-      lastMessageAt: r.last_message_at ? new Date(String(r.last_message_at)).toISOString() : null,
+      lastMessageAt: toIsoTimestampOrNull(r.last_message_at),
       lastMessageText: r.last_message_text ? String(r.last_message_text) : null,
     }));
   }
@@ -708,7 +712,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     const attemptDelays: number[] = [];
     for (const c of convs) {
       if (!c.attempted_at) continue;
-      const delayMin = (new Date(String(c.created_at)).getTime() - new Date(String(c.attempted_at)).getTime()) / 60000;
+      const delayMin = ((new Date(toIsoTimestamp(c.created_at)).getTime() - new Date(toIsoTimestamp(c.attempted_at)).getTime())) / 60000;
       if (!Number.isFinite(delayMin)) continue;
       attemptDelays.push(delayMin);
       if (delayMin >= 0 && delayMin <= 30) within30Num += 1;
@@ -718,7 +722,7 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     const resolveMins: number[] = [];
     for (const c of convs) {
       if (c.status === 'resolved' && c.resolved_at) {
-        const mins = (new Date(String(c.resolved_at)).getTime() - new Date(String(c.created_at)).getTime()) / 60000;
+        const mins = (new Date(toIsoTimestamp(c.resolved_at)).getTime() - new Date(toIsoTimestamp(c.created_at)).getTime()) / 60000;
         if (Number.isFinite(mins) && mins >= 0) resolveMins.push(mins);
       }
     }
@@ -745,9 +749,9 @@ function mapAction(row: Record<string, unknown>): any {
     status: String(row.status) as any,
     tmsResponse: (row.tms_response as Record<string, unknown> | null) ?? null,
     error: (row.error as Record<string, unknown> | null) ?? null,
-    createdAt: new Date(String(row.created_at)).toISOString(),
-    updatedAt: new Date(String(row.updated_at)).toISOString(),
-    lastVerifiedAt: row.last_verified_at ? new Date(String(row.last_verified_at)).toISOString() : null,
+    createdAt: toIsoTimestamp(row.created_at),
+    updatedAt: toIsoTimestamp(row.updated_at),
+    lastVerifiedAt: toIsoTimestampOrNull(row.last_verified_at),
   };
 }
 
@@ -762,9 +766,9 @@ function mapConversation(row: Record<string, unknown>): ConversationRecord {
     language: (row.language as string | null) ?? null,
     customerHash: (row.customer_hash as string | null) ?? null,
     status: row.status as ConversationRecord["status"],
-    createdAt: new Date(String(row.created_at)).toISOString(),
-    attemptedAt: row.attempted_at ? new Date(String(row.attempted_at)).toISOString() : null,
-    resolvedAt: row.resolved_at ? new Date(String(row.resolved_at)).toISOString() : null,
+    createdAt: toIsoTimestamp(row.created_at),
+    attemptedAt: toIsoTimestampOrNull(row.attempted_at),
+    resolvedAt: toIsoTimestampOrNull(row.resolved_at),
   };
 }
 
@@ -775,6 +779,7 @@ function mapMessage(row: Record<string, unknown>): MessageRecord {
     role: row.role as MessageRecord["role"],
     text: String(row.text),
     language: (row.language as string | null) ?? null,
-    createdAt: new Date(String(row.created_at)).toISOString(),
+    createdAt: toIsoTimestamp(row.created_at),
   };
 }
+
