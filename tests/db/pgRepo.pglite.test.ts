@@ -206,4 +206,63 @@ describe("PgRepo on PGlite (real repo, no real Postgres)", () => {
       await repo.close();
     }
   }, 30_000);
+
+  it("active filter matches repo status (same fixture pattern as repo.contract listConversations)", async () => {
+    const db = new PGlite();
+    const pool = pglitePool(db);
+    const repo = new PgRepo({ pool: pool as any });
+    try {
+      await applyMigrations(db, await listMigrationFiles());
+
+      const base = {
+        tenantKey: "tenant-1",
+        tmsKeyEncrypted: "enc-test",
+        ndrId: null,
+        customerHash: null,
+        openingText: "hi",
+        openingLanguage: "en",
+      };
+      const c1 = await repo.createConversation({ ...base, awb: "AWB-1", brand: "BrandA", reasonCode: "REASON_A", language: "fr" });
+      const c2 = await repo.createConversation({ ...base, awb: "AWB-2", brand: "BrandA", reasonCode: "REASON_A", language: "en" });
+      const c3 = await repo.createConversation({ ...base, awb: "AWB-3", brand: "BrandA", reasonCode: "REASON_B", language: "fr" });
+      const c4 = await repo.createConversation({ ...base, awb: "AWB-4", brand: "BrandB", reasonCode: "REASON_A", language: "hi" });
+      await repo.appendMessage({ conversationId: c1.id, tenantKey: c1.tenantKey, role: "customer", text: "hello filter", language: "fr" });
+      await repo.markConversationResolved({ conversationId: c2.id, tenantKey: c2.tenantKey, resolvedAt: new Date().toISOString() });
+      await repo.markConversationHandedOver({ conversationId: c3.id, tenantKey: c3.tenantKey, reason: "test" });
+
+      // Reproduce the contract-test fixture shape: refresh from repo so fixture reflects DB state.
+      // (Before fix, the contract test kept stale c2/c3 objects with status 'awaiting_customer',
+      // so it expected 4 active but PgRepo correctly returned 2.)
+      const fixture = [
+        (await repo.getConversation(c1.id, c1.tenantKey))!,
+        (await repo.getConversation(c2.id, c2.tenantKey))!,
+        (await repo.getConversation(c3.id, c3.tenantKey))!,
+        (await repo.getConversation(c4.id, c4.tenantKey))!,
+      ];
+      // Prove the status mutations actually happened in DB (the stale-fixture trap).
+      expect(fixture.find((c) => c.id === c1.id)?.status).toBe("awaiting_customer");
+      expect(fixture.find((c) => c.id === c2.id)?.status).toBe("resolved");
+      expect(fixture.find((c) => c.id === c3.id)?.status).toBe("handed_over");
+      expect(fixture.find((c) => c.id === c4.id)?.status).toBe("awaiting_customer");
+
+      const rows = await repo.listConversations({ status: "active", limit: 50 });
+      const fixtureIds = new Set(fixture.map((c) => c.id));
+      const returnedFixtureIds = rows.map((r: any) => r.id).filter((id: string) => fixtureIds.has(id));
+      const expectedIds = fixture
+        .filter((c) => !["resolved", "closed", "opted_out", "handed_over", "ops_followup"].includes(c.status))
+        .map((c) => c.id);
+
+      // Only c1,c4 are active (c2 resolved, c3 handed_over).
+      expect(expectedIds.sort()).toEqual([c1.id, c4.id].sort());
+      expect(returnedFixtureIds.sort()).toEqual(expectedIds.sort());
+      // And the stale-fixture expectation would have been wrong (would include c2,c3) — which is
+      // why the contract test failed on real Postgres but passed on InMemory (same object ref).
+      const staleFixture = [c1, c2, c3, c4];
+      const staleExpected = staleFixture.filter((c) => !["resolved", "closed", "opted_out", "handed_over", "ops_followup"].includes(c.status)).map((c) => c.id);
+      expect(staleExpected).toHaveLength(4); // stale objects still say awaiting_customer
+      expect(returnedFixtureIds).toHaveLength(2); // repo correctly returns only truly-active ones
+    } finally {
+      await repo.close();
+    }
+  }, 30_000);
 });

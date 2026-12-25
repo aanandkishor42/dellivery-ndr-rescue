@@ -292,7 +292,14 @@ function defineRepoContract(
       await repo.markConversationResolved({ conversationId: c2.id, tenantKey: c2.tenantKey, resolvedAt: new Date().toISOString() });
       await repo.markConversationHandedOver({ conversationId: c3.id, tenantKey: c3.tenantKey, reason: "test" });
 
-      const fixture = [c1, c2, c3, c4];
+      // Refresh from repo so fixture reflects post-mutation DB state (PgRepo returns fresh rows;
+      // InMemoryRepo mutates in place, so this keeps the test correct for both).
+      const fixture = [
+        (await repo.getConversation(c1.id, c1.tenantKey))!,
+        (await repo.getConversation(c2.id, c2.tenantKey))!,
+        (await repo.getConversation(c3.id, c3.tenantKey))!,
+        (await repo.getConversation(c4.id, c4.tenantKey))!,
+      ];
       const earliest = fixture.reduce((min, c) => (c.createdAt < min ? c.createdAt : min), fixture[0]!.createdAt);
       const dateFrom = new Date(Date.parse(earliest) - 60_000).toISOString();
       const dateTo = new Date(Date.now() + 60_000).toISOString();
