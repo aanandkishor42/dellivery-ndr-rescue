@@ -461,14 +461,18 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
                 // conversation is marked resolved by writeback; keep state consistent
                 finalState = { ...finalState, handedOver: false };
                 finalOutcome = { ...finalOutcome, status: "closed" };
-              } else if (wb.needsHumanTakeover) {
+              } else if (
+                wb.status === "failed" &&
+                wb.actionType === "reattempt" &&
+                wb.customerSafeDetail === "reattempt_date_invalid_at_write_time"
+              ) {
+                // Invalid reattempt date/slot at write time: re-ask, keep collecting. Do NOT hand over.
+                finalState = { ...finalState, handedOver: false, phase: "collecting" as AgentPhase, pendingAction: null, collected: { ...finalState.collected, date: undefined, slot: undefined } };
+                finalOutcome = { ...finalOutcome, action: "none", status: "collecting", needsHumanTakeover: false };
+              } else {
                 // unknown/failed - never claim success
                 finalState = { ...finalState, handedOver: true, phase: "handed_over" as AgentPhase };
                 finalOutcome = { ...finalOutcome, status: "closed", needsHumanTakeover: true };
-              } else {
-                // Validation failed at write time (e.g. invalid/Sunday reattempt date): re-ask, keep collecting.
-                finalState = { ...finalState, handedOver: false, phase: "collecting" as AgentPhase, pendingAction: null };
-                finalOutcome = { ...finalOutcome, action: "none", status: "collecting", needsHumanTakeover: false };
               }
             }
           } catch {

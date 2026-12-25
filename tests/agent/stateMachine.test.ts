@@ -199,6 +199,25 @@ describe("code-owned conversation state machine", () => {
     expect(res.replyText).toMatch(/morning|afternoon|evening/i);
   });
 
+  it("Monday 2026-12-28 (same now) is accepted and reaches awaiting_confirmation", async () => {
+    // Same now as Sunday test: IST 2026-12-25 (2026-12-24T18:30:00Z), window 25-28.
+    // 2026-12-28 is a Monday (in-window, not Sunday) so it must be accepted.
+    const { deps } = setup([
+      llmJson({ intent: "reattempt", extracted: { date: "2026-12-28", slot: "morning" } }),
+    ]);
+    const res = await runAgentTurn(
+      deps,
+      turnInput({ customerText: "Monday morning please", now: new Date("2026-12-24T18:30:00Z") }),
+    );
+    expect(res.outcome.status).toBe("awaiting_confirmation");
+    expect(res.outcome.action).toBe("none");
+    expect(res.state.pendingAction).toBe("reattempt");
+    expect(res.state.phase).toBe("awaiting_confirmation");
+    expect(res.state.collected.date).toBe("2026-12-28");
+    expect(res.state.collected.slot).toBe("morning");
+    expect(res.replyText).toMatch(/confirm|reply with/i);
+  });
+
   it("rejects unserviceable pincodes via the checker and re-asks", async () => {
     const { deps } = setup([
       llmJson({
