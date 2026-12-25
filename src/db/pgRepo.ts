@@ -47,16 +47,27 @@ const LAST_MESSAGE_COLUMNS = {
   agent: "last_agent_message_at",
 } as const;
 
+export type PgPoolLike = Pick<pg.Pool, "query" | "connect" | "end" | "on">;
+
 export type PgRepoOptions = {
-  connectionString: string;
+  connectionString?: string;
   /** Test-only: set search_path to an isolated schema. */
   schema?: string;
+  /** Test-only: inject a pg.Pool-compatible pool (e.g. a PGlite adapter). */
+  pool?: PgPoolLike;
 };
 
 export class PgRepo implements ConversationRepo, HealthChecker {
-  readonly pool: pg.Pool;
+  readonly pool: PgPoolLike;
 
   constructor(options: PgRepoOptions) {
+    if (options.pool) {
+      this.pool = options.pool;
+      return;
+    }
+    if (!options.connectionString) {
+      throw new Error("PgRepo requires connectionString or pool");
+    }
     const schema = options.schema;
     if (schema && !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(schema)) {
       throw new Error("Invalid schema name");
@@ -651,14 +662,18 @@ export class PgRepo implements ConversationRepo, HealthChecker {
     // last_message_at desc (nulls last), then created_at desc, then id desc.
     // Truncate to milliseconds in ORDER BY so SQL ordering agrees with JS millisecond-precision
     // ISO values we return (Postgres timestamps can carry microseconds).
+    // Wrap in a subquery so ORDER BY can reference last_message_at inside date_trunc()
+    // (Postgres cannot use a SELECT alias inside an expression at the same query level).
     const res = await this.pool.query(
-      `SELECT c.id, c.tenant_key, c.awb, c.ndr_id, c.brand, c.reason_code, c.language, c.customer_hash, c.status, c.attempted_at, c.created_at, c.resolved_at,
-              (SELECT m.created_at FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
-              (SELECT m.text FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_text
-         FROM conversations c
-         ${whereSql}
-         ORDER BY date_trunc('milliseconds', last_message_at) DESC NULLS LAST, date_trunc('milliseconds', c.created_at) DESC, c.id DESC
-         LIMIT ${limitPlaceholder}`,
+      `SELECT * FROM (
+         SELECT c.id, c.tenant_key, c.awb, c.ndr_id, c.brand, c.reason_code, c.language, c.customer_hash, c.status, c.attempted_at, c.created_at, c.resolved_at,
+                (SELECT m.created_at FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
+                (SELECT m.text FROM messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message_text
+           FROM conversations c
+           ${whereSql}
+       ) sub
+       ORDER BY date_trunc('milliseconds', sub.last_message_at) DESC NULLS LAST, date_trunc('milliseconds', sub.created_at) DESC, sub.id DESC
+       LIMIT ${limitPlaceholder}`,
       params.values,
     );
     return res.rows.map((r: any) => ({
