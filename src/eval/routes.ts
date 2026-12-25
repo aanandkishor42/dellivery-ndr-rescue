@@ -313,9 +313,10 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
 
         // Closed/resolved/handed-over conversations: polite reply, no LLM, no second write.
         if (isTerminalConversationStatus(conv.status)) {
+          const st = await deps.repo.getAgentState(id).catch(() => null);
+          const terminalLang = normalizeLanguage(st?.language ?? conv.language);
           // Ops takeover pause: store the customer message but do not reply (and never auto-reply as agent).
           if (conv.status === "handed_over") {
-            const st = await deps.repo.getAgentState(id).catch(() => null);
             if (st?.opsPaused) {
               try {
                 await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
@@ -324,10 +325,10 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
               return reply.code(200).send({ messages: [] });
             }
           }
-          const replyText = alreadyHandledReply(language);
+          const replyText = alreadyHandledReply(terminalLang);
           try {
             await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
-            await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "agent", text: replyText, language });
+            await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "agent", text: replyText, language: terminalLang });
             await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "customer_message", detail: { masked: safeTimelineTextMasked(text, {}) } });
             await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "agent_message", detail: { kind: "already_handled" } });
           } catch {
@@ -363,10 +364,11 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
               } catch { /* ignore */ }
               return reply.code(200).send({ messages: [] });
             }
-            const replyText = alreadyHandledReply(language);
+            const handledLang = normalizeLanguage(state.language ?? conv.language);
+            const replyText = alreadyHandledReply(handledLang);
             try {
               await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
-              await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "agent", text: replyText, language });
+              await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "agent", text: replyText, language: handledLang });
             } catch { /* ignore */ }
             return reply.code(200).send({ messages: [{ text: replyText }] });
           }
@@ -477,9 +479,10 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
             }
           } catch {
             // Writeback threw unexpectedly - never claim success.
-            finalReply = language === "hi" || language === "hinglish"
+            const errLang = normalizeLanguage(finalState.language ?? state.language ?? conv.language);
+            finalReply = errLang === "hi" || errLang === "hinglish"
               ? "Aapka request note kar liya gaya hai. Hamari team iski confirmation karegi."
-              : language === "ta"
+              : errLang === "ta"
                 ? "உங்கள் கோரிக்கை பதிவு செய்யப்பட்டது. எங்கள் குழு உறுதிப்படுத்தும்."
                 : "Your request has been noted. Our team will confirm it shortly.";
             finalState = { ...finalState, handedOver: true, phase: "handed_over" as AgentPhase };

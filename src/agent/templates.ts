@@ -159,6 +159,18 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
   },
 };
 
+const SHORT_ACK_RE =
+  /^(?:(?:yes|yeah|yep|yup|ok|okay|okie|sure|fine|correct|right|confirm|confirmed|haan|han|ha|ji|hmm|hm|acha|accha|theek|thik|sahi|bilkul|k|kk|no|nope|nah|nahi|na|mat|cancel|stop|thanks|thank you|thx|dhanyavad|shukriya|seri|sari|aamam|aama|illai|illa|puriyala|please|pls|plz)[\s,!.\-?]*)+$/i;
+
+function isShortAck(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (SHORT_ACK_RE.test(trimmed)) return true;
+  // Very short Latin-only replies (e.g. "yes", "ok") carry no reliable language signal.
+  const letters = trimmed.replace(/[\s\p{P}\p{S}\d]/gu, "");
+  return letters.length > 0 && letters.length <= 4 && !/[\u0900-\u097F\u0B80-\u0BFF]/.test(trimmed);
+}
+
 export function resolveReplyLanguage(
   conversationLanguage: SupportedLanguage,
   customerText: string,
@@ -166,6 +178,10 @@ export function resolveReplyLanguage(
 ): SupportedLanguage {
   if (/[\u0B80-\u0BFF]/.test(customerText)) return "ta";
   if (/[\u0900-\u097F]/.test(customerText)) return "hi";
-  if (llmDetected) return llmDetected;
+  // Short acknowledgements (yes/ok/haan/ji etc.) must not switch the established language.
+  if (isShortAck(customerText)) return conversationLanguage;
+  if (llmDetected === "en" || llmDetected === "hi" || llmDetected === "hinglish" || llmDetected === "ta") {
+    return llmDetected;
+  }
   return conversationLanguage;
 }

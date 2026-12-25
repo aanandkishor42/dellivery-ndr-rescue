@@ -191,6 +191,9 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
     askedFor: state.askedFor ?? null,
     pincodeRetries: state.pincodeRetries ?? 0,
     phase: state.phase === "opened" ? "collecting" : state.phase,
+    // Persist the resolved language so short acks (yes/ok/haan) keep the established language
+    // and substantive messages can establish it (e.g. Hinglish on first real message).
+    language,
   };
 
   // NDR-seeded address values are known PII too; mask them before the prompt and in diagnostics.
@@ -342,6 +345,8 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
   const out = llmResult.output;
   const restore = masked.restore;
   const replyLanguage = resolveReplyLanguage(state.language, customerText, out.detected_language);
+  // Persist the established/detected language for future turns (short acks won't switch it).
+  next.language = replyLanguage;
   // Diagnostic extracted values stay masked (placeholder if the LLM echoed one).
   const maskDiagnosticValue = (raw: string | null | undefined): string | null =>
     raw ? maskForPrompt(raw, effectiveKnown).text : null;

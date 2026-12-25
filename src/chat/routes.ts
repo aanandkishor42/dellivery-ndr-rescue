@@ -219,8 +219,9 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
 
       // Closed/resolved/handed-over conversations.
       if (isTerminalConversationStatus(conv.status)) {
+        const st = await deps.repo.getAgentState(id).catch(() => null);
+        const terminalLang = normalizeLanguage(st?.language ?? conv.language);
         if (conv.status === "handed_over") {
-          const st = await deps.repo.getAgentState(id).catch(() => null);
           if (st?.opsPaused) {
             try {
               await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
@@ -229,10 +230,10 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
             return reply.code(200).send({ messages: [] });
           }
         }
-        const replyText = alreadyHandledReply(language);
+        const replyText = alreadyHandledReply(terminalLang);
         try {
           await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
-          await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "agent", text: replyText, language });
+          await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "agent", text: replyText, language: terminalLang });
           await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "customer_message", detail: { masked: safeTimelineTextMasked(text, {}) } });
           await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "agent_message", detail: { kind: "already_handled" } });
         } catch { /* ignore */ }
@@ -253,8 +254,9 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
           try { await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language }); await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "customer_message", detail: { masked: safeTimelineTextMasked(text, {}), ops_paused: true } }); } catch { /* ignore */ }
           return reply.code(200).send({ messages: [] });
         }
-        const replyText = alreadyHandledReply(language);
-        try { await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language }); await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "agent", text: replyText, language }); } catch { /* ignore */ }
+        const handledLang = normalizeLanguage(state.language ?? conv.language);
+        const replyText = alreadyHandledReply(handledLang);
+        try { await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language }); await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "agent", text: replyText, language: handledLang }); } catch { /* ignore */ }
         return reply.code(200).send({ messages: [{ text: replyText, role: "agent" }] });
       }
 
@@ -306,7 +308,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
             }
           }
         } catch {
-          finalReply = language === "hi" || language === "hinglish" ? "Aapka request note kar liya gaya hai. Hamari team iski confirmation karegi." : language === "ta" ? "உங்கள் கோரிக்கை பதிவு செய்யப்பட்டது. எங்கள் குழு உறுதிப்படுத்தும்." : "Your request has been noted. Our team will confirm it shortly.";
+          const errLang = normalizeLanguage(finalState.language ?? state.language ?? conv.language);
+          finalReply = errLang === "hi" || errLang === "hinglish" ? "Aapka request note kar liya gaya hai. Hamari team iski confirmation karegi." : errLang === "ta" ? "உங்கள் கோரிக்கை பதிவு செய்யப்பட்டது. எங்கள் குழு உறுதிப்படுத்தும்." : "Your request has been noted. Our team will confirm it shortly.";
           finalState = { ...finalState, handedOver: true, phase: "handed_over" as AgentPhase };
           finalOutcome = { ...finalOutcome, status: "closed", needsHumanTakeover: true };
           writebackStatus = "unknown";
