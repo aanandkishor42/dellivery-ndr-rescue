@@ -461,10 +461,14 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
                 // conversation is marked resolved by writeback; keep state consistent
                 finalState = { ...finalState, handedOver: false };
                 finalOutcome = { ...finalOutcome, status: "closed" };
-              } else {
+              } else if (wb.needsHumanTakeover) {
                 // unknown/failed - never claim success
                 finalState = { ...finalState, handedOver: true, phase: "handed_over" as AgentPhase };
                 finalOutcome = { ...finalOutcome, status: "closed", needsHumanTakeover: true };
+              } else {
+                // Validation failed at write time (e.g. invalid/Sunday reattempt date): re-ask, keep collecting.
+                finalState = { ...finalState, handedOver: false, phase: "collecting" as AgentPhase, pendingAction: null };
+                finalOutcome = { ...finalOutcome, action: "none", status: "collecting", needsHumanTakeover: false };
               }
             }
           } catch {

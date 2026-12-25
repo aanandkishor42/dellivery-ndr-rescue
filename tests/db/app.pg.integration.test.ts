@@ -13,6 +13,7 @@ import { FakeLlmProvider, llmJson } from "../helpers/fakeLlm.js";
 import { FakeTmsServer } from "../helpers/fakeTms.js";
 import { startReminderWorker } from "../../src/reminders/worker.js";
 import { maskString } from "../../src/lib/pii.js";
+import { firstNonSundayInReattemptWindow, istDateString } from "../../src/lib/time.js";
 
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const describeIf = TEST_DATABASE_URL ? describe : describe.skip;
@@ -104,16 +105,35 @@ describeIf("App integration (PgRepo + fake TMS + fake LLM)", () => {
     expect(m1.statusCode).toBe(200);
 
     // Make state deterministic for ready_to_write confirmation.
+    const reattemptDate = firstNonSundayInReattemptWindow();
+    const reattemptSlot = "morning" as const;
     const state = await repo.getAgentState(convId);
     expect(state).toBeTruthy();
-    state!.collected = { ...(state!.collected ?? {}), date: "2026-12-24", slot: "morning" };
+    state!.collected = { ...(state!.collected ?? {}), date: reattemptDate, slot: reattemptSlot };
     state!.pendingAction = "reattempt";
     state!.state = "awaiting_confirmation";
     await repo.saveAgentTurn(state!, { conversationId: convId, model: "m", promptTokens: 0, completionTokens: 0, totalTokens: 0, fallbackUsed: false, handedOver: false, outcomeAction: "none" });
 
     const confirm = await app.inject({ method: "POST", url: `/api/eval/conversations/${convId}/messages`, payload: { text: "Yes, confirm" } });
     expect(confirm.statusCode).toBe(200);
-    expect(confirm.json().messages[0].text).toMatch(/confirmed|scheduled|booked/i);
+    const confirmText = String(confirm.json().messages?.[0]?.text ?? "");
+    const confirmOk = /confirmed|scheduled|booked/i.test(confirmText);
+    if (!confirmOk) {
+      const ledgerRows = await repo.listActionLedger(convId);
+      const convRow = await repo.getConversation(convId);
+      const tmsCalls = fake.calls.map((c) => ({ method: c.method, url: c.url, idempotencyKey: c.idempotencyKey, body: c.body }));
+      const tmsAppliedWrites = fake.appliedWrites.map((c) => ({ method: c.method, url: c.url, idempotencyKey: c.idempotencyKey, body: c.body }));
+      console.error("PG APP CONFIRM DIAGNOSTICS:", JSON.stringify({
+        requested_date: reattemptDate,
+        requested_slot: reattemptSlot,
+        today_ist: istDateString(),
+        conversation_status: convRow?.status ?? null,
+        ledger_rows: ledgerRows.map((r) => ({ status: r.status, action_type: r.actionType, idempotency_key: r.id })),
+        fake_tms_calls: tmsCalls,
+        fake_tms_applied_writes: tmsAppliedWrites,
+      }, null, 2));
+    }
+    expect(confirmText).toMatch(/confirmed|scheduled|booked/i);
 
     // Write-back went through ledger exactly once.
     const writes = fake.calls.filter((c) => c.method === "POST" && c.url.includes("/v1/shipments/AWB-PGAPP-1/reattempt"));

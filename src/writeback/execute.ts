@@ -4,6 +4,8 @@ import { validateReattemptInput } from "../lib/time.js";
 import { loadConversationTmsKey } from "../lib/tmsKeyStore.js";
 import type { ConversationRecord, ConversationRepo } from "../db/repo.js";
 import type { AgentState, AgentOutcomeAction, CollectedFields } from "../agent/stateMachine.js";
+import { TEMPLATES } from "../agent/templates.js";
+import type { SupportedLanguage } from "../conversations/opening.js";
 import type { TmsClientRegistry } from "../tms/registry.js";
 import { TmsAmbiguousWriteError, TmsHttpError } from "../tms/client.js";
 import type { TmsClient } from "../tms/client.js";
@@ -169,13 +171,16 @@ export async function executeWriteback(deps: WritebackDeps, args: {
   if (normalized.actionType === "reattempt") {
     const v = validateReattemptInput({ date: normalized.payload.date, slot: normalized.payload.slot }, now);
     if (!v.ok) {
+      // Invalid date/slot at write time (e.g. Sunday/out-of-window). Do NOT confirm or
+      // pretend the request was noted; ask the customer to pick a valid day and slot.
+      const lang = (["en", "hi", "hinglish", "ta"].includes(language) ? language : "en") as SupportedLanguage;
       return {
         status: "failed",
         actionType: normalized.actionType,
         idempotencyKey: "",
-        replyText: honestUnknownReply(language),
+        replyText: TEMPLATES[lang].askReattempt,
         customerSafeDetail: "reattempt_date_invalid_at_write_time",
-        needsHumanTakeover: true,
+        needsHumanTakeover: false,
         ledgerStatus: "failed",
       };
     }

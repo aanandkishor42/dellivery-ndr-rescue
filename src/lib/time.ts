@@ -70,6 +70,20 @@ export function isValidSlot(slot: string): slot is TmsSlot {
   return (TMS_SLOTS as readonly string[]).includes(slot);
 }
 
+/**
+ * First non-Sunday date within the reattempt window (today..today+3 IST).
+ * The window is always 4 days so it always contains at least 3 non-Sundays.
+ */
+export function firstNonSundayInReattemptWindow(now: Date = new Date()): string {
+  const today = istDateString(now);
+  for (let offset = 0; offset <= 3; offset += 1) {
+    const candidate = addDays(today, offset);
+    if (candidate && !isSunday(candidate)) return candidate;
+  }
+  // Unreachable for a 4-day window, but keep a deterministic fallback.
+  return today;
+}
+
 export type ReattemptValidation =
   | { ok: true; date: string; slot: TmsSlot }
   | { ok: false; reason: string };

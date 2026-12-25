@@ -180,6 +180,25 @@ describe("code-owned conversation state machine", () => {
     expect(bad.replyText).toContain("morning");
   });
 
+  it("customer asks for Sunday: re-asks for a valid day/slot (no confirmation/write)", async () => {
+    // Default NOW is IST 2026-12-23 (2026-12-22T18:30:00Z), window 23-26 (no Sunday).
+    // Use now=IST 2026-12-25 (2026-12-24T18:30:00Z) so window is 25-28 and 2026-12-27 is Sunday.
+    const { deps } = setup([
+      llmJson({ intent: "reattempt", extracted: { date: "2026-12-27", slot: "morning" } }),
+    ]);
+    const res = await runAgentTurn(
+      deps,
+      turnInput({ customerText: "Sunday morning please", now: new Date("2026-12-24T18:30:00Z") }),
+    );
+    expect(res.outcome.status).toBe("collecting");
+    expect(res.outcome.action).toBe("none");
+    expect(res.state.pendingAction).toBeNull();
+    expect(res.state.phase).not.toBe("ready_to_write");
+    expect(res.state.phase).not.toBe("awaiting_confirmation");
+    expect(res.replyText).toContain("Sunday");
+    expect(res.replyText).toMatch(/morning|afternoon|evening/i);
+  });
+
   it("rejects unserviceable pincodes via the checker and re-asks", async () => {
     const { deps } = setup([
       llmJson({

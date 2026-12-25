@@ -25,13 +25,15 @@ function testEnv() {
 describe("P4 writeback", () => {
   const cleanups: Array<() => Promise<void>> = [];
   afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
+  const NOW = new Date("2026-12-23T10:00:00Z"); // IST 2026-12-23 15:30
+  const nowFn = () => NOW;
 
   async function setup(agentDeps?: AgentDeps) {
     const fake = new FakeTmsServer();
     const baseUrl = await fake.start();
     const repo = new InMemoryRepo();
-    const tmsRegistry = new TmsClientRegistry({ baseUrl, maxPerMinute: 1000, sleep: async () => {} });
-    const app = buildApp({ env: testEnv(), repo, tmsRegistry, agentDeps, logger: false });
+    const tmsRegistry = new TmsClientRegistry({ baseUrl, maxPerMinute: 1000, sleep: async () => {}, now: nowFn });
+    const app = buildApp({ env: testEnv(), repo, tmsRegistry, agentDeps, logger: false, now: nowFn });
     await app.ready();
     cleanups.push(async () => { await app.close(); await fake.stop(); });
     return { fake, repo, app, tmsRegistry };
@@ -73,7 +75,7 @@ describe("P4 writeback", () => {
     const conv = (await repo.getConversation(convId))!;
     const agentState = (await repo.getAgentState(convId))!;
     const res2 = await executeWriteback(
-      { repo, tmsRegistry, encryptionSecret: TEST_ENCRYPTION_SECRET },
+      { repo, tmsRegistry, encryptionSecret: TEST_ENCRYPTION_SECRET, now: nowFn },
       { conversation: conv, state: { ...agentState, language: "en" as any, phase: agentState.state as any, collected: agentState.collected as any, pendingAction: "reattempt", redirectCount: 0, optedOut: false, handedOver: false, reasonCode: conv.reasonCode } as any, outcomeAction: "reattempt", collected: { date: "2026-12-24", slot: "morning" } as any },
     );
     const writesAfter = fake.calls.filter((c) => c.method === "POST" && c.url.includes("/reattempt"));
@@ -163,7 +165,7 @@ describe("P4 writeback", () => {
     })();
     const conv = (await repo.getConversation(convId))!;
     const baseState: any = { reasonCode: conv.reasonCode, language: "en", phase: "ready_to_write", collected: { date: "2026-12-24", slot: "morning" }, pendingAction: "reattempt", askedFor: null, pincodeRetries: 0, redirectCount: 0, optedOut: false, handedOver: false };
-    const deps = { repo, tmsRegistry, encryptionSecret: TEST_ENCRYPTION_SECRET, now: () => new Date("2026-12-23T10:00:00Z") };
+    const deps = { repo, tmsRegistry, encryptionSecret: TEST_ENCRYPTION_SECRET, now: nowFn };
 
     // Definitive 4xx failure (BAD_DATE) -> failed, but not permanently blocking.
     fake.setFault("POST", "/v1/shipments/AWB-R4/reattempt", { status400: true });
