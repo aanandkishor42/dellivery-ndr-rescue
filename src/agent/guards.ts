@@ -52,6 +52,11 @@ const UNSAFE_PROMISE_RE =
   /\b(?:refund|discount|compensation|cashback|\d+\s*%\s*off|guaranteed?)\b|रिफंड|छूट देंगे|मुआवज़ा|தள்ளுபடி|பணம் திருப்பி|இழப்பீடு/i;
 const INTERNAL_LEAK_RE =
   /CUSTOMER_NOT_REACHABLE|ADDRESS_ISSUE|FUTURE_DELIVERY_REQUESTED|CUSTOMER_REFUSED|COD_NOT_READY|ready_to_write|awaiting_confirmation|\b(?:TMS|LLM|JSON|stack trace|Error:)\b/i;
+// General outbound guardrail: a completed confirmation/scheduling claim is only allowed
+// after the writeback actually succeeded (successReply). Confirmation *questions*
+// ("Shall I confirm ...?", "पुष्टि करूँ?") and "team will confirm" are not claims.
+const CONFIRMATION_CLAIM_RE =
+  /\b(?:confirmed|thank\s+you\s+for\s+confirming|as\s+scheduled|we\s+will\s+proceed|confirm\s+ho\s+gaya|confirm\s+ho\s+gayi|confirm\s+kar\s+diya|k[a]?n[fz]?irm|kansfirm)\b|पुष्टि\s+हो\s+ग[ईया]|पुष्टि\s+कर\s+द[ीया]|आपकी\s+पुष्टि|पुष्टि\s+के\s+लिए\s+धन्यवाद|कन्फ(?:र्म|़र्म|र्)|निर्धारित\s+अनुसार|तय\s+अनुसार|உறுதிப்படுத்தப்பட்டது|உறுதிப்படுத்தினேன்|உறுதி\s+செய்யப்பட்டது|கன்ஃபார்ம்|கன்ஃபர்ம்/i;
 
 export function detectAbuse(text: string): boolean {
   return ABUSE_RE.test(text);
@@ -124,16 +129,22 @@ export function guardOutbound(
   text: string,
   language: SupportedLanguage,
   context: "cod" | "refused" = "cod",
+  options: { allowConfirmationClaim?: boolean } = {},
 ): { text: string; replaced: boolean } {
   const trimmed = text.trim();
   const safeTemplates = new Set([
     TEMPLATES[language].noPromise("cod"),
     TEMPLATES[language].noPromise("refused"),
+    TEMPLATES[language].askReattempt,
   ]);
   if (safeTemplates.has(trimmed)) return { text: trimmed, replaced: false };
   if (!trimmed) return { text: TEMPLATES[language].fallback, replaced: true };
   if (UNSAFE_PROMISE_RE.test(trimmed) || INTERNAL_LEAK_RE.test(trimmed)) {
     return { text: TEMPLATES[language].noPromise(context), replaced: true };
+  }
+  if (!options.allowConfirmationClaim && CONFIRMATION_CLAIM_RE.test(trimmed)) {
+    // No successful write -> never claim confirmation; ask for the missing day and slot.
+    return { text: TEMPLATES[language].askReattempt, replaced: true };
   }
   return { text: trimmed, replaced: false };
 }

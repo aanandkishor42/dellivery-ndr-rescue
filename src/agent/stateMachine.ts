@@ -1,5 +1,5 @@
 import type { SupportedLanguage } from "../conversations/opening.js";
-import { addDays, istDateString } from "../lib/time.js";
+import { addDays, isSunday, isValidSlot, istDateString, parseDateString } from "../lib/time.js";
 import type { KnownPii } from "../lib/piiPrompt.js";
 import { maskForPrompt } from "../lib/piiPrompt.js";
 import { emptyUsage, type TokenUsage } from "../llm/types.js";
@@ -284,6 +284,16 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
     return finish(TEMPLATES[handoverLanguage].askPincode, "none", "collecting");
   };
 
+  // A confirmation word with nothing pending must never sound like a confirmed delivery.
+  // Ask for the missing day and slot instead; no LLM call (so no hallucinated confirmation).
+  if (
+    (state.phase === "collecting" || state.phase === "opened") &&
+    !state.pendingAction &&
+    detectConfirmation(customerText)
+  ) {
+    return finish(TEMPLATES[language].askReattempt, "none", "collecting");
+  }
+
   // Confirmation of a previously validated action -> ready_to_write (P4 executes writes).
   // Only a validated awaiting_confirmation phase may confirm; a rejected pincode stays in
   // collecting so "Yes, correct" cannot silently skip validation.
@@ -294,8 +304,10 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
       next.askedFor = null;
       const payload: Record<string, unknown> = { ...next.collected };
       if (action === "rto") payload.rto_reason = next.collected.rto_reason ?? "customer_refused";
+      // Pre-write acknowledgement only: guardOutbound rejects any confirmation claim here,
+      // and routes replace this reply with the writeback success reply after the TMS write.
       return finish(
-        TEMPLATES[language].confirmed(summaryFor(action, next.collected)),
+        TEMPLATES[language].processing(summaryFor(action, next.collected)),
         action,
         "ready_to_write",
         { rto_reason: action === "rto" ? next.collected.rto_reason ?? "customer_refused" : undefined, payload },
@@ -493,6 +505,26 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
       );
     }
     if (!valid.ok) {
+      // Weekday-only failure (Sunday is not bookable): propose the next valid day in the
+      // today..+3 IST window with the same slot and store it as the pending reattempt.
+      // One explicit yes then books it through the normal ledger path.
+      const slotCandidate = (merged.slot ?? "").trim().toLowerCase();
+      if (valid.reason === "date must not be a Sunday" && isValidSlot(slotCandidate)) {
+        const proposed = nextBookableDayInWindow(now, merged.date ?? undefined);
+        if (proposed) {
+          const slot = slotCandidate;
+          next.collected.date = proposed;
+          next.collected.slot = slot;
+          next.askedFor = null;
+          next.pendingAction = "reattempt";
+          next.phase = "awaiting_confirmation";
+          return finish(
+            TEMPLATES[replyLanguage].sundayProposal(proposed, slot),
+            "none",
+            "awaiting_confirmation",
+          );
+        }
+      }
       return finish(TEMPLATES[replyLanguage].askReattempt, "none", "collecting");
     }
     next.collected.date = valid.date;
@@ -512,4 +544,22 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
 function getReattemptWindowIst(now: Date): { todayIst: string; maxIst: string } {
   const todayIst = istDateString(now);
   return { todayIst, maxIst: addDays(todayIst, 3) ?? todayIst };
+}
+
+// First bookable (non-Sunday) day within today..+3 IST. Prefer the first valid
+// day after the requested Sunday when one exists in the window (e.g. Saturday's
+// "tomorrow" Sunday -> Monday); otherwise fall back to the earliest valid day.
+function nextBookableDayInWindow(now: Date, requestedDate?: string): string | null {
+  const { todayIst, maxIst } = getReattemptWindowIst(now);
+  const candidates: string[] = [];
+  for (let offset = 0; offset <= 3; offset += 1) {
+    const candidate = addDays(todayIst, offset);
+    if (candidate && !isSunday(candidate)) candidates.push(candidate);
+  }
+  if (candidates.length === 0) return null;
+  if (requestedDate && parseDateString(requestedDate)) {
+    const after = candidates.find((d) => d > requestedDate && d <= maxIst);
+    if (after) return after;
+  }
+  return candidates[0];
 }

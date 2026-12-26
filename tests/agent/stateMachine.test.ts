@@ -180,7 +180,7 @@ describe("code-owned conversation state machine", () => {
     expect(bad.replyText).toContain("morning");
   });
 
-  it("customer asks for Sunday: re-asks for a valid day/slot (no confirmation/write)", async () => {
+  it("customer asks for Sunday: proposes the next valid day with the same slot in awaiting_confirmation", async () => {
     // Default NOW is IST 2026-12-23 (2026-12-22T18:30:00Z), window 23-26 (no Sunday).
     // Use now=IST 2026-12-25 (2026-12-24T18:30:00Z) so window is 25-28 and 2026-12-27 is Sunday.
     const { deps } = setup([
@@ -190,13 +190,24 @@ describe("code-owned conversation state machine", () => {
       deps,
       turnInput({ customerText: "Sunday morning please", now: new Date("2026-12-24T18:30:00Z") }),
     );
-    expect(res.outcome.status).toBe("collecting");
+    expect(res.outcome.status).toBe("awaiting_confirmation");
     expect(res.outcome.action).toBe("none");
-    expect(res.state.pendingAction).toBeNull();
-    expect(res.state.phase).not.toBe("ready_to_write");
-    expect(res.state.phase).not.toBe("awaiting_confirmation");
+    expect(res.state.pendingAction).toBe("reattempt");
+    expect(res.state.phase).toBe("awaiting_confirmation");
+    expect(res.state.collected).toMatchObject({ date: "2026-12-28", slot: "morning" });
     expect(res.replyText).toContain("Sunday");
-    expect(res.replyText).toMatch(/morning|afternoon|evening/i);
+    expect(res.replyText).toContain("2026-12-28");
+    expect(res.replyText).toContain("morning");
+    expect(res.replyText).not.toMatch(/confirmed|as scheduled/i);
+
+    const yes = await runAgentTurn(deps, turnInput({
+      state: res.state,
+      customerText: "Yes, correct",
+      now: new Date("2026-12-24T18:30:00Z"),
+    }));
+    expect(yes.outcome.action).toBe("reattempt");
+    expect(yes.outcome.status).toBe("ready_to_write");
+    expect(yes.outcome.payload).toMatchObject({ date: "2026-12-28", slot: "morning" });
   });
 
   it("Monday 2026-12-28 (same now) is accepted and reaches awaiting_confirmation", async () => {

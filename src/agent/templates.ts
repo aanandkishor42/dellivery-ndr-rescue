@@ -9,6 +9,7 @@ export type TemplateSet = {
   noPromise: (context: "cod" | "refused") => string;
   fallback: string;
   askReattempt: string;
+  sundayProposal: (date: string, slot: string) => string;
   askAddress: string;
   askAddressBeforeReattempt: (date: string, slot: string) => string;
   askPincode: string;
@@ -17,6 +18,9 @@ export type TemplateSet = {
   addressConfirm: (line1: string, landmark: string, city: string, pincode: string) => string;
   prepaidConfirm: (paymentLink?: string | null) => string;
   rtoConfirm: (reason: "customer_refused" | "not_ordered" | "customer_requested") => string;
+  // Pre-write acknowledgement only; never claims a successful write.
+  // Only executeWriteback's successReply may state that the write succeeded.
+  processing: (summary: string) => string;
   confirmed: (summary: string) => string;
   humanTakeover: string;
 };
@@ -32,6 +36,8 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
         : "I can't promise a refund, discount, or compensation. You can choose a reattempt or have the order returned to sender.",
     fallback: "Thank you for your message. Could you tell me your preferred delivery day (today to next 3 days, not Sunday) and slot (morning, afternoon, or evening)?",
     askReattempt: "Please share one preferred day (today to next 3 days, not Sunday) and slot (morning, afternoon, or evening).",
+    sundayProposal: (date, slot) =>
+      `Sunday is not available for delivery reattempt. Shall I schedule ${date} (${slot}) instead? Please reply Yes to confirm.`,
     askAddress: "Please share your full address with house/flat number, landmark, city, and 6-digit pincode.",
     askAddressBeforeReattempt: (date, slot) =>
       `I have noted ${date} (${slot}) for the reattempt. Before I confirm it, please share your corrected address with house/flat number, landmark, city, and 6-digit pincode — or explicitly confirm that the address on file is correct.`,
@@ -55,6 +61,7 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
       reason === "not_ordered"
         ? "I understand you did not place this order. Shall I confirm the return of the shipment to sender? Please reply Yes to confirm."
         : "I understand you don't want this delivery. Shall I confirm the return of the shipment to sender? Please reply Yes to confirm.",
+    processing: (summary) => `Thank you. I am submitting ${summary} now.`,
     confirmed: (summary) => `Confirmed: ${summary} No further action is needed from you right now.`,
     humanTakeover: "Thank you for your message. A member of our team will review this and follow up with you.",
   },
@@ -68,6 +75,8 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
         : "Main refund, discount ya compensation ka promise nahi kar sakta. Aap reattempt choose kar sakte hain ya order wapas bhejwa sakte hain.",
     fallback: "Aapka message mil gaya. Delivery ke liye kaunsa din (aaj se agle 3 din, Sunday nahi) aur slot (morning/afternoon/evening) sahi rahega?",
     askReattempt: "Kripya ek din (aaj se agle 3 din, Sunday nahi) aur slot (morning/afternoon/evening) batayein.",
+    sundayProposal: (date, slot) =>
+      `Sunday delivery reattempt ke liye available nahi hai. Kya ${date} (${slot}) theek rahega? Confirm karne ke liye Haan bhejiye.`,
     askAddress: "Kripya poora address bhejiye: house/flat number, landmark, city aur 6-digit pincode.",
     askAddressBeforeReattempt: (date, slot) =>
       `Maine ${date} (${slot}) reattempt ke liye note kar liya hai. Confirm karne se pehle kripya sahi address bhejiye: house/flat number, landmark, city aur 6-digit pincode — ya clearly batayein ki file wala address sahi hai.`,
@@ -91,6 +100,7 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
       reason === "not_ordered"
         ? "Samajh gaya, aapne ye order nahi kiya. Kya main shipment wapas bhejne ki pushti karoon? Confirm karne ke liye Haan bhejiye."
         : "Samajh gaya, aapko ye order nahi chahiye. Kya main shipment wapas bhejne ki pushti karoon? Confirm karne ke liye Haan bhejiye.",
+    processing: (summary) => `Thanks. Main abhi ${summary} ke liye request bhej raha hoon.`,
     confirmed: (summary) => `Confirm ho gaya: ${summary} Aapko abhi aur kuch karne ki zaroorat nahi hai.`,
     humanTakeover: "Aapka message mil gaya. Hamari team is dekhegi aur aapse aage baat karegi.",
   },
@@ -104,6 +114,8 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
         : "मैं रिफंड, छूट या मुआवज़े का वादा नहीं कर सकता। आप री-अटेम्प्ट चुन सकते हैं या ऑर्डर वापस भेज सकते हैं।",
     fallback: "आपका संदेश मिल गया। डिलीवरी के लिए कौन-सा दिन (आज से अगले 3 दिन, रविवार नहीं) और स्लॉट (morning/afternoon/evening) सही रहेगा?",
     askReattempt: "कृपया एक दिन (आज से अगले 3 दिन, रविवार नहीं) और स्लॉट (morning/afternoon/evening) बताएं।",
+    sundayProposal: (date, slot) =>
+      `रविवार डिलीवरी री-अटेम्प्ट के लिए उपलब्ध नहीं है। क्या ${date} (${slot}) के लिए री-अटेम्प्ट तय करूँ? पुष्टि के लिए हाँ लिखें।`,
     askAddress: "कृपया पूरा पता भेजें: घर/फ़्लैट नंबर, लैंडमार्क, शहर और 6-अंकों का पिनकोड।",
     askAddressBeforeReattempt: (date, slot) =>
       `मैंने री-अटेम्प्ट के लिए ${date} (${slot}) नोट कर लिया है। पुष्टि करने से पहले कृपया सही पता भेजें: घर/फ़्लैट नंबर, लैंडमार्क, शहर और 6-अंकों का पिनकोड — या स्पष्ट रूप से बताएं कि फ़ाइल में मौजूद पता सही है।`,
@@ -127,6 +139,7 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
       reason === "not_ordered"
         ? "समझ गया, आपने यह ऑर्डर नहीं किया। क्या मैं शिपमेंट वापस भेजने की पुष्टि करूँ? पुष्टि के लिए हाँ लिखें।"
         : "समझ गया, आपको यह ऑर्डर नहीं चाहिए। क्या मैं शिपमेंट वापस भेजने की पुष्टि करूँ? पुष्टि के लिए हाँ लिखें।",
+    processing: (summary) => `धन्यवाद। मैं अभी ${summary} के लिए अनुरोध भेज रहा हूँ।`,
     confirmed: (summary) => `पुष्टि हो गई: ${summary} अभी आपको और कुछ करने की आवश्यकता नहीं है।`,
     humanTakeover: "आपका संदेश मिल गया। हमारी टीम इसे देखकर आपसे संपर्क करेगी।",
   },
@@ -140,6 +153,8 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
         : "பணம் திருப்பி, தள்ளுபடி அல்லது இழப்பீடு வழங்குவதாக உறுதியளிக்க முடியாது. மீண்டும் டெலிவரி அல்லது பொருளைத் திருப்பி அனுப்பலாம்.",
     fallback: "உங்கள் செய்தி கிடைத்தது. டெலிவரிக்கு எந்த நாள் (இன்று முதல் அடுத்த 3 நாட்கள், ஞாயிறு அல்ல) மற்றும் நேரம் (morning/afternoon/evening) சரியாக இருக்கும்?",
     askReattempt: "ஒரு நாள் (இன்று முதல் அடுத்த 3 நாட்கள், ஞாயிறு அல்ல) மற்றும் நேரம் (morning/afternoon/evening) சொல்லுங்கள்.",
+    sundayProposal: (date, slot) =>
+      `ஞாயிறு மறுடெலிவரிக்கு கிடைக்காது. ${date} (${slot}) அன்று மீண்டும் டெலிவரி செய்யலாமா? உறுதிப்படுத்த \"ஆம்\" என்று பதிலளியுங்கள்.`,
     askAddress: "முழு முகவரியை அனுப்புங்கள்: வீடு/பிளாட் எண், அடையாள இடம், நகரம் மற்றும் 6 இலக்க பின்கோடு.",
     askAddressBeforeReattempt: (date, slot) =>
       `நான் ${date} (${slot}) மறுமுயற்சிக்காக குறித்துள்ளேன். உறுதிப்படுத்துவதற்கு முன், சரியான முகவரியை அனுப்புங்கள்: வீடு/பிளாட் எண், அடையாள இடம், நகரம் மற்றும் 6 இலக்க பின்கோடு — அல்லது கோப்பில் உள்ள முகவரி சரி என தெளிவாக உறுதிப்படுத்துங்கள்.`,
@@ -163,6 +178,7 @@ export const TEMPLATES: Record<SupportedLanguage, TemplateSet> = {
       reason === "not_ordered"
         ? "நீங்கள் இந்த ஆர்டரைச் செய்யவில்லை எனப் புரிந்தது. பொருளைத் திருப்பி அனுப்புவதை உறுதிப்படுத்தலாமா? உறுதிப்படுத்த \"ஆம்\" என்று பதிலளியுங்கள்."
         : "இந்தப் பொருள் தேவையில்லை எனப் புரிந்தது. பொருளைத் திருப்பி அனுப்புவதை உறுதிப்படுத்தலாமா? உறுதிப்படுத்த \"ஆம்\" என்று பதிலளியுங்கள்.",
+    processing: (summary) => `நன்றி. ${summary} கோரிக்கையை இப்போது அனுப்புகிறேன்.`,
     confirmed: (summary) => `உறுதிப்படுத்தப்பட்டது: ${summary} இப்போது உங்களுக்கு வேறு எதுவும் செய்யத் தேவையில்லை.`,
     humanTakeover: "உங்கள் செய்தி கிடைத்தது. எங்கள் குழு இதைப் பார்த்து உங்களைத் தொடர்பு கொள்ளும்.",
   },

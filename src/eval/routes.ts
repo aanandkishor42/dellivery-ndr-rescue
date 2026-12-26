@@ -17,6 +17,7 @@ import {
   type CollectedFields,
 } from "../agent/stateMachine.js";
 import { TEMPLATES, type AddressField } from "../agent/templates.js";
+import { guardOutbound } from "../agent/guards.js";
 import { tmsPincodeChecker } from "../agent/validators.js";
 import { maskForPrompt } from "../lib/piiPrompt.js";
 import { customerHashFromNdrItem } from "../lib/optOut.js";
@@ -428,6 +429,7 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
         let writebackStatus: string | null = null;
         let lastActionType: string | null = null;
         let lastActionIdempotencyKey: string | null = null;
+        let writeSucceeded = false;
 
         // Execute write-back only from ready_to_write outcomes, and opt_out action (opt-out ONLY).
         const shouldWriteback =
@@ -456,6 +458,7 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
               lastActionType = wb.actionType;
               lastActionIdempotencyKey = wb.idempotencyKey || null;
               if (wb.status === "succeeded" || wb.status === "already_succeeded") {
+                writeSucceeded = true;
                 finalState = { ...finalState, phase: "closed_opted_out" as AgentPhase, optedOut: result.outcome.action === "opt_out" ? true : finalState.optedOut };
                 if (result.outcome.action !== "opt_out") {
                   finalState = { ...finalState, phase: "ready_to_write" as AgentPhase }; // resolved is tracked on conversation
@@ -491,6 +494,14 @@ export function registerEvalRoutes(app: FastifyInstance, deps: EvalDeps): void {
             } catch { /* ignore */ }
           }
         }
+
+        // General guard: no outbound may claim confirmation unless a write actually succeeded.
+        finalReply = guardOutbound(
+          finalReply,
+          normalizeLanguage(finalState.language ?? state.language ?? conv.language),
+          finalState.reasonCode === "CUSTOMER_REFUSED" ? "refused" : "cod",
+          { allowConfirmationClaim: writeSucceeded },
+        ).text;
 
         try {
           await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });

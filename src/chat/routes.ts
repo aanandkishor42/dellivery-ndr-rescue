@@ -18,6 +18,7 @@ import {
   type CollectedFields,
 } from "../agent/stateMachine.js";
 import { TEMPLATES, type AddressField } from "../agent/templates.js";
+import { guardOutbound } from "../agent/guards.js";
 import { tmsPincodeChecker } from "../agent/validators.js";
 import { maskForPrompt } from "../lib/piiPrompt.js";
 import { customerHashFromNdrItem } from "../lib/optOut.js";
@@ -282,6 +283,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
       let writebackStatus: string | null = null;
       let lastActionType: string | null = null;
       let lastActionIdempotencyKey: string | null = null;
+      let writeSucceeded = false;
 
       const shouldWriteback = result.outcome.status === "ready_to_write" || result.outcome.action === "opt_out";
       if (shouldWriteback) {
@@ -290,6 +292,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
           if (wb) {
             finalReply = wb.replyText; writebackStatus = wb.ledgerStatus; lastActionType = wb.actionType; lastActionIdempotencyKey = wb.idempotencyKey || null;
             if (wb.status === "succeeded" || wb.status === "already_succeeded") {
+              writeSucceeded = true;
               finalState = { ...finalState, phase: "closed_opted_out" as AgentPhase, optedOut: result.outcome.action === "opt_out" ? true : finalState.optedOut };
               if (result.outcome.action !== "opt_out") finalState = { ...finalState, phase: "ready_to_write" as AgentPhase };
               finalState = { ...finalState, handedOver: false };
@@ -316,6 +319,14 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
           try { await deps.repo.markConversationHandedOver({ conversationId: id, tenantKey: conv.tenantKey, reason: "writeback_exception" }); await deps.repo.cancelReminder(id); await deps.repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: id, awb: conv.awb, eventType: "takeover", detail: { reason: "writeback_exception" } }); } catch { /* ignore */ }
         }
       }
+
+      // General guard: no outbound may claim confirmation unless a write actually succeeded.
+      finalReply = guardOutbound(
+        finalReply,
+        normalizeLanguage(finalState.language ?? state.language ?? conv.language),
+        finalState.reasonCode === "CUSTOMER_REFUSED" ? "refused" : "cod",
+        { allowConfirmationClaim: writeSucceeded },
+      ).text;
 
       try {
         await deps.repo.appendMessage({ conversationId: id, tenantKey: conv.tenantKey, role: "customer", text, language: conv.language });
