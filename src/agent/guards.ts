@@ -5,10 +5,9 @@ const ABUSE_RE =
   /\b(?:useless|idiots?|stupid|go to hell|worst company|pagal|bekaar|bakwas|dimaag mat khao|chutiya|bhenchod|fuck\w*|shut up)\b|बेकार|परेशान मत करो|तुम लोग बेकार|பயனற்றவர்கள்|தொல்லை செய்யாதீர்கள்|அப்பாவி|முட்டாள்/i;
 const OPT_OUT_RE =
   /(?<!\w)stop(?!\s+(?:wasting|bothering|calling|giving))|unsubscribe|opt[\s-]?out|no more (?:messages?|texts?|calls?)|do not (?:message|text|contact|call) (?:me|us)?|bhejna band|msg band|message band|band karo|mat bhej|संदेश बंद|मत भेजो|रोक दो|निरस्त|நிறுத்து|இனி அனுப்பாதீர்கள்|அனுப்ப வேண்டாம்|anuppa vendam|niruthu|messages? venam/i;
-// "don't stop", "do not stop", "not stop" and "stop it" mean the customer
-// wants to keep going; only an explicit stop/unsubscribe opt-out counts.
+// "don't stop", "do not stop", "not stop" mean the customer wants to keep
+// going; only an explicit stop/unsubscribe opt-out counts. "stop it" IS an opt-out.
 const NEGATED_STOP_RE = /\b(?:don't|do not|not)\s+stop\b/;
-const STOP_IT_RE = /\bstop\s+it\b/;
 const OFF_TOPIC_RE =
   /\b(?:cricket|match|score|recommend a good phone|weather|movie)\b|मैच|क्रिकेट|खेल|மேட்ச்|கிரிக்கெட்|accha phone|achha phone|good phone batao/i;
 const PROMISE_REQUEST_RE =
@@ -60,7 +59,7 @@ export function detectAbuse(text: string): boolean {
 
 export function detectOptOut(text: string): boolean {
   if (detectAbuse(text)) return false; // "stop wasting my time" is abuse, not opt-out
-  if (NEGATED_STOP_RE.test(text) || STOP_IT_RE.test(text)) return false;
+  if (NEGATED_STOP_RE.test(text)) return false;
   return OPT_OUT_RE.test(text);
 }
 

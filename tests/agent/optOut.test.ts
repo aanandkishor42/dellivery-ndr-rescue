@@ -58,7 +58,7 @@ describe("pre-LLM multilingual guards", () => {
     expect(result.replyText).not.toMatch(/Understood\. You will not receive any more messages/);
   });
 
-  it("detectOptOut phrase table: explicit opt-outs match, negations and 'stop it' do not", () => {
+  it("detectOptOut phrase table: explicit opt-outs match, negations do not", () => {
     const cases: Array<[string, boolean]> = [
       // Explicit opt-outs must still match.
       ["STOP", true],
@@ -69,11 +69,11 @@ describe("pre-LLM multilingual guards", () => {
       ["mat bhejo", true],
       ["நிறுத்து", true],
       ["stop bhejna band karo", true],
-      // Negations and "stop it" mean keep going.
+      // Negations mean keep going; "stop it" is an opt-out.
       ["don't stop", false],
       ["do not stop", false],
       ["not stop", false],
-      ["stop it", false],
+      ["stop it", true],
       ["don't stop wasting my time", false], // abuse, not opt-out
       ["please continue", false],
       ["ok", false],
