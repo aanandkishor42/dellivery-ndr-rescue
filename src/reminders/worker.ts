@@ -10,6 +10,15 @@ export type ReminderWorkerDeps = {
   logger?: { info: (obj: unknown, msg: string) => void; error: (obj: unknown, msg: string) => void };
 };
 
+// Conversation/agent-state conditions under which a claimed reminder must not be sent.
+const SKIP_CONVERSATION_STATUSES = new Set([
+  "resolved",
+  "closed",
+  "handed_over",
+  "opted_out",
+  "ops_followup",
+]);
+
 export function startReminderWorker(deps: ReminderWorkerDeps): { stop: () => Promise<void> } {
   const intervalMs = deps.intervalMs ?? 30_000;
   const batchSize = deps.batchSize ?? 20;
@@ -28,6 +37,20 @@ export function startReminderWorker(deps: ReminderWorkerDeps): { stop: () => Pro
         try {
           // Defense in depth: opt-out may have arrived after claim but before send.
           if (r.customerHash && (await deps.repo.isOptedOut(r.tenantKey, r.customerHash))) {
+            await deps.repo.cancelReminder(r.conversationId);
+            continue;
+          }
+          // Re-load the conversation and agent state: the conversation may have
+          // been resolved/closed/handed over/opt-out/ops-paused after the claim.
+          const conv = await deps.repo.getConversation(r.conversationId, r.tenantKey);
+          const agentState = await deps.repo.getAgentState(r.conversationId);
+          if (
+            !conv ||
+            SKIP_CONVERSATION_STATUSES.has(conv.status) ||
+            agentState?.optedOut === true ||
+            agentState?.handedOver === true ||
+            agentState?.opsPaused === true
+          ) {
             await deps.repo.cancelReminder(r.conversationId);
             continue;
           }

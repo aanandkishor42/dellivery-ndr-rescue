@@ -11,6 +11,21 @@ import { FakeTmsServer } from "../helpers/fakeTms.js";
 
 const TEST_ENCRYPTION_SECRET = "test-only-encryption-secret-32chars";
 
+// Repo wrapper that flips the conversation to resolved right after a reminder is claimed.
+class ResolvedAfterClaimRepo extends InMemoryRepo {
+  async claimDueReminders(nowIso: string, limit: number) {
+    const due = await super.claimDueReminders(nowIso, limit);
+    for (const r of due) {
+      await this.markConversationResolved({
+        conversationId: r.conversationId,
+        tenantKey: r.tenantKey,
+        resolvedAt: new Date().toISOString(),
+      });
+    }
+    return due;
+  }
+}
+
 function testEnv() {
   return loadEnv({
     DATABASE_URL: "postgresql://user:password@localhost:5432/ndr_rescue",
@@ -90,5 +105,32 @@ describe("P4 reminders", () => {
 
     await app.close();
     await fake.stop();
+  });
+
+  it("claimed reminder is skipped and cancelled when the conversation is resolved before send", async () => {
+    const repo = new ResolvedAfterClaimRepo();
+    const conv = await repo.createConversation({
+      tenantKey: "t1",
+      tmsKeyEncrypted: "enc",
+      awb: "AWB-RACE",
+      reasonCode: "CUSTOMER_NOT_REACHABLE",
+      language: "en",
+    });
+    await repo.scheduleReminder({ conversationId: conv.id, tenantKey: "t1", awb: "AWB-RACE", dueAt: "2026-12-23T09:00:00Z" });
+
+    // The wrapper flips the conversation to resolved right after the claim,
+    // i.e. after the worker has claimed the reminder but before it sends.
+    const w = startReminderWorker({ repo, intervalMs: 5, now: () => new Date("2026-12-23T10:00:00Z") });
+    await new Promise((r) => setTimeout(r, 40));
+    await w.stop();
+
+    // No reminder message was appended.
+    const msgs = await repo.listMessages(conv.id);
+    expect(msgs.filter((m) => m.role === "agent")).toHaveLength(0);
+    // No reminder_sent timeline event (no markReminderSent side effects).
+    const tl = await repo.listTimeline("AWB-RACE", "t1");
+    expect(tl.filter((e) => e.eventType === "reminder_sent")).toHaveLength(0);
+    // The reminder was cancelled, not sent.
+    expect(await repo.claimDueReminders("2026-12-23T10:00:00Z", 10)).toEqual([]);
   });
 });
