@@ -1,39 +1,49 @@
 # Dellivery NDR Rescue Agent
 
-- AI agent that rescues failed COD deliveries (NDR) by chatting with the customer, collecting the right info, confirming, then writing the outcome back to the TMS.
-- Supports 5 NDR reason codes (`CUSTOMER_NOT_REACHABLE`, `ADDRESS_ISSUE`, `FUTURE_DELIVERY_REQUESTED`, `CUSTOMER_REFUSED`, `COD_NOT_READY`) in 4 languages (`en`, `hi` Devanagari, `hinglish` Roman, `ta` Tamil).
-- Safety-first: no refunds/discounts/compensation promises, no RTO on STOP (opt-out uses `/opt-out` only), PII masked before LLM/logs, idempotent TMS write-backs with a ledger gate.
-- Includes a customer chat demo (`/chat`) and an ops console (`/ops`) for monitoring/takeover; backend is Fastify + Postgres (Neon) + Gemini (structured JSON output).
-- Eval hooks are gated behind `EVAL_HOOKS_ENABLED` and are disabled in normal runs.
+- AI agent that rescues failed cash-on-delivery (COD) deliveries (NDR = non-delivery report): it chats with the customer, collects the right information, confirms it, and writes the outcome back to the TMS exactly once.
+- Handles 5 NDR reason codes (`CUSTOMER_NOT_REACHABLE`, `ADDRESS_ISSUE`, `FUTURE_DELIVERY_REQUESTED`, `CUSTOMER_REFUSED`, `COD_NOT_READY`) in 4 languages (`en`, `hi` Devanagari, `hinglish` Roman, `ta` Tamil script).
+- Core design rule: **code owns state and side effects; the LLM only extracts meaning and drafts reply text.** Dates, slots, pincodes, confirmations and every TMS write are decided and validated in code.
+- Safety first: no refund/discount/compensation promises, STOP never triggers an RTO (opt-out calls `/opt-out` only), PII is masked before any LLM prompt and in logs, TMS write-backs are idempotent and ledger-gated.
+- Includes a customer chat demo (`/chat`) and an ops console (`/ops`) with human takeover and metrics. Stack: Node.js + TypeScript + Fastify, Postgres (Neon), Gemini (structured JSON output), React + Vite.
+- Eval hooks (`/api/eval/*`) are gated behind `EVAL_HOOKS_ENABLED`; they are switched on for the live deployment so automated tests can run.
 
 ## Live deployment
 
 - Live URL: https://dellivery-ndr-rescue-tgne.onrender.com
 - Health: `GET /healthz`
-- Customer demo: `GET /chat` (server creates a sandbox TMS tenant; the TMS key never reaches the browser)
-- Ops console: `GET /ops` (enabled only when ops env vars are set)
+- Customer demo: `GET /chat` (the server creates a sandbox TMS tenant; the TMS key never reaches the browser)
+- Ops console: `GET /ops` (enabled only when the ops env vars are set)
 
-**Exact eval endpoints (enabled only when `EVAL_HOOKS_ENABLED=true`; otherwise 404):**
-- `POST /api/eval/conversations` — body `{ "awb": "<awb>", "tms_api_key": "<tms sandbox key>" }`. Looks up the NDR in TMS, creates a conversation, returns the opening message (or an opted-out record).
+**Exact eval endpoints (enabled only when `EVAL_HOOKS_ENABLED=true`; otherwise 404; enabled on the live deployment):**
+- `POST /api/eval/conversations` — body `{ "awb": "<awb>", "tms_api_key": "<tms sandbox key>" }` → `{ "conversation_id": "...", "messages": [{ "text": "..." }] }`. Reads that shipment's NDR from the TMS with that key and starts a fresh conversation.
+- `POST /api/eval/conversations/{id}/messages` — body `{ "text": "<customer message>" }` → `{ "messages": [{ "text": "..." }] }`. Delivers one customer message and returns the agent's replies after it has finished acting (including any TMS write-back). Returns an empty list when the customer has opted out.
 
-**TMS write-back action/tool names (idempotent, ledger-gated):** `reattempt`, `address_update`, `prepaid` (switch to prepaid), `rto` (confirm RTO — used only for confirmed return/refused/not-ordered flows, **never** for STOP), `opt_out` (legal STOP path). The LLM returns structured JSON only (`detected_language`, `intent`, `extracted`, `abuse`, `reply_text`); it does not call TMS directly.
+**TMS write-back action names (idempotent, ledger-gated):** `reattempt`, `address_update`, `prepaid` (switch COD to prepaid; the reply includes the TMS payment link), `rto` (used only for confirmed return / refused / not-ordered flows, **never** for STOP), `opt_out` (the legal STOP path). The LLM returns structured JSON only (`detected_language`, `intent`, `extracted`, `abuse`, `reply_text`); it never calls the TMS directly.
+
+## Documents
+
+- [docs/discovery.md](docs/discovery.md): users, today's process, success metrics, scope, risks, week-1 plan
+- [ARCHITECTURE.md](ARCHITECTURE.md): diagram, data model, one-rescue sequence, idempotency design, failure handling, trade-offs
+- [docs/runbook.md](docs/runbook.md): what to measure in week 1, kill criteria, kill switch, rollback
+- [docs/eval-report.md](docs/eval-report.md): results of replaying the 300 sample conversations
+- [docs/AI_USAGE.md](docs/AI_USAGE.md): honest log of how AI was used
 
 ## Local setup (Windows PowerShell)
 
-1. **Prereqs:** Node.js 20–24, npm, a Postgres database (Neon recommended), a TMS sandbox API key, a Gemini API key.
-2. **Clone / open the repo** and install dependencies:
+1. **Prerequisites:** Node.js 20–24, npm, a Postgres database (Neon recommended), a TMS sandbox API key, a Gemini API key.
+2. **Open the repo** and install dependencies:
    ```powershell
    npm install
    npm --prefix web install
    ```
 3. **Create a Neon Postgres database** (or any Postgres). Copy the connection string (include `sslmode=require` for Neon).
-4. **Create `.env`** from the example (do not commit `.env`):
+4. **Create `.env`** from the example (never commit `.env`):
    ```powershell
    Copy-Item .env.example .env
    ```
-   Fill in the values (names only documented below; never commit secrets).
-5. **Set required env vars** in `.env`: `DATABASE_URL`, `TMS_KEY_ENCRYPTION_SECRET` (>= 32 chars), `OPT_OUT_HASH_SECRET` (>= 32 chars), and for LLM runs `GEMINI_API_KEY` + `LLM_MODEL` (and optionally `LLM_FALLBACK_MODEL`). Set `EVAL_HOOKS_ENABLED=true` only for local eval/testing.
-6. **Run migrations:**
+   Fill in the values (the variable names are documented below).
+5. **Set the required variables** in `.env`: `DATABASE_URL`, `TMS_KEY_ENCRYPTION_SECRET` (at least 32 characters), `OPT_OUT_HASH_SECRET` (at least 32 characters), and for LLM runs `GEMINI_API_KEY` + `LLM_MODEL` (optionally `LLM_FALLBACK_MODEL`). Set `EVAL_HOOKS_ENABLED=true` to enable the eval endpoints.
+6. **Run the migrations:**
    ```powershell
    npm run migrate
    ```
@@ -42,8 +52,8 @@
    npm run build
    npm start
    ```
-   Or for dev (server watch): `npm run dev` (serves API; build the web with `npm run build:web` if you need the UI).
-8. **TMS sandbox key:** create/use a sandbox tenant key from the TMS sandbox (`TMS_BASE_URL` default points to the provided sandbox). The key is passed per request (eval/chat demo) and stored encrypted at rest per conversation; never log it.
+   For development (server watch): `npm run dev`. Build the web app with `npm run build:web` if you need the UI.
+8. **TMS sandbox key:** create a sandbox tenant with `POST /v1/sandbox/tenants` on the TMS sandbox (`TMS_BASE_URL` points to it by default). The key is passed per request (eval / chat demo) and stored encrypted per conversation. It is never logged.
 
 ## `.env.example` (variable names)
 
@@ -51,74 +61,79 @@
 |---|---|
 | `PORT` | HTTP port (default 3000). |
 | `NODE_ENV` | `development` / `test` / `production`. |
-| `DATABASE_URL` | Postgres connection string (Neon in prod). Required. |
-| `TMS_BASE_URL` | TMS sandbox/base URL. |
-| `TMS_RATE_LIMIT_PER_MIN` | Max TMS calls/min (client-side limiter). |
-| `TMS_KEY_ENCRYPTION_SECRET` | AES-256-GCM key material for encrypting per-conversation TMS keys (>= 32 chars). Required. |
-| `OPT_OUT_HASH_SECRET` | HMAC secret for durable opt-out phone hashing (>= 32 chars). Required. |
-| `EVAL_HOOKS_ENABLED` | `true` enables `/api/eval/*` (404 when not `true`). |
+| `DATABASE_URL` | Postgres connection string (Neon in production). Required. |
+| `TMS_BASE_URL` | TMS sandbox / base URL. |
+| `TMS_RATE_LIMIT_PER_MIN` | Max TMS calls per minute (client-side limiter). |
+| `TMS_KEY_ENCRYPTION_SECRET` | Key material for AES-256-GCM encryption of per-conversation TMS keys (at least 32 characters). Required. |
+| `OPT_OUT_HASH_SECRET` | HMAC secret for the durable opt-out registry (at least 32 characters). Required. |
+| `EVAL_HOOKS_ENABLED` | `true` enables `/api/eval/*` (404 otherwise). |
 | `LLM_PROVIDER` | LLM provider name (default `gemini`). |
-| `LLM_MODEL` | Primary model name (from env, not hard-coded). |
+| `LLM_MODEL` | Primary model name (from env, never hard-coded). |
 | `LLM_FALLBACK_MODEL` | Fallback model name. |
 | `GEMINI_API_KEY` | Gemini API key (never logged). |
-| `LOG_LEVEL` | `debug`/`info`/`warn`/`error`. |
-| `REMINDER_DELAY_MINUTES_DEFAULT` | Reminder delay (minutes). |
-| `REMINDER_DELAY_SECONDS_OVERRIDE` | Optional test override (seconds). |
-| `NDR_POLL_TENANT_API_KEY` | Optional: enables NDR poller for this tenant (server-side only). |
+| `LOG_LEVEL` | `debug` / `info` / `warn` / `error`. |
+| `REMINDER_DELAY_MINUTES_DEFAULT` | Reminder delay in minutes. |
+| `REMINDER_DELAY_SECONDS_OVERRIDE` | Optional override in seconds (tests only). |
+| `NDR_POLL_TENANT_API_KEY` | Optional: enables the NDR poller for this tenant (server side only). |
 | `NDR_POLL_INTERVAL_SECONDS` | Poll interval. |
-| `NDR_WEBHOOK_SECRET` | Shared secret for `POST /api/ndr/webhook` (`x-ndr-webhook-secret`); endpoint refuses when unset. |
-| `OPS_USERNAME` / `OPS_PASSWORD` / `OPS_SESSION_SECRET` | Enable `/ops` + `/api/ops/*` (all three required; `OPS_SESSION_SECRET` >= 32 chars). |
-| `LLM_PRICE_INPUT_PER_M` / `LLM_PRICE_OUTPUT_PER_M` | Optional INR per-million-token pricing for ops/replay cost metrics. |
+| `NDR_WEBHOOK_SECRET` | Shared secret for `POST /api/ndr/webhook` (header `x-ndr-webhook-secret`); the endpoint refuses requests when unset. |
+| `OPS_USERNAME` / `OPS_PASSWORD` / `OPS_SESSION_SECRET` | Enable `/ops` and `/api/ops/*` (all three required; `OPS_SESSION_SECRET` at least 32 characters). Without them these routes return 404. |
+| `LLM_PRICE_INPUT_PER_M` / `LLM_PRICE_OUTPUT_PER_M` | Optional price in INR per million input / output tokens, used for the cost metrics in the ops console and the replay report. |
 
 ## Commands
 
 ```powershell
 npm run build          # tsc (server) + vite build (web)
-npm test               # vitest run (unit/contract/route/PGlite integration)
+npm test               # vitest run (unit, contract, route, safety and PGlite migration tests)
 npm run migrate        # apply SQL migrations in order
-npm run migrate:down   # show rollback guidance (migrations are additive; no automatic down)
+npm run migrate:down   # rollback guidance (migrations are additive; no automatic down)
 npm run dev            # tsx watch src/server.ts
 npm start              # node dist/server.js (after build)
 
-# Replay (does real LLM calls when configured; writes report only with --report)
+# Replay of the 300 sample conversations (makes real LLM calls)
 npx tsx scripts/replay-samples.ts --limit 20
-npx tsx scripts/replay-samples.ts --report
+npx tsx scripts/replay-samples.ts --ids CONV014,CONV018 --verbose
+npx tsx scripts/replay-samples.ts --today 2026-12-23 --report   # pin "today" (IST) for date validation
+npx tsx scripts/replay-samples.ts --report                      # writes docs/eval-report.md
 
-# Chaos harness (local, in-memory; simulates TMS failures/restarts/idempotency)
+# Chaos harness (local, in-memory; random 500s, 429s and responses dropped after a successful write)
 npx tsx scripts/chaos.ts
 ```
 
+The Postgres integration tests run only when `TEST_DATABASE_URL` points to a disposable database (a Neon branch works well); migrations are also applied on every `npm test` run by an in-process Postgres (PGlite).
+
 ## Test logins / demo
 
-- Ops console: open `/ops` → username `ops`, password `<set in the submission form note>`. (Only works when `OPS_USERNAME`/`OPS_PASSWORD`/`OPS_SESSION_SECRET` are configured; otherwise `/ops` and `/api/ops/*` return 404.)
-- Customer demo: open `/chat` → “Start demo session” creates a sandbox tenant server-side and lists NDRs; open an NDR to chat. No TMS key is exposed to the browser.
+- **Ops console:** open `/ops` and sign in with username `ops` and password `<DEMO_PASSWORD>` (a demo-only password for sandbox data). It works only when `OPS_USERNAME`, `OPS_PASSWORD` and `OPS_SESSION_SECRET` are configured; otherwise `/ops` and `/api/ops/*` return 404.
+- **Customer demo:** open `/chat` and click "Start demo session". The server creates a sandbox tenant, lists open NDRs, and you can pick one to chat. No TMS key is exposed to the browser.
+- **Try this:** pick a `CUSTOMER_NOT_REACHABLE` NDR, write "Monday morning please", then "yes". The shipment gets exactly one reattempt; a second "yes" gets "already handled". Say STOP in another conversation: the customer is opted out and gets no further messages. In `/ops`, take over a conversation and watch the agent stay silent until you hand it back.
 
-## Feature status
+## Feature status (mapped to the challenge requirements)
 
-| ID | Feature | Status | Notes |
-|---|---|---:|---|
-| M1 | NDR ingestion (poller + webhook) | partial | Webhook `POST /api/ndr/webhook` (shared-secret auth, dedup by NDR id, skips opted-out). Poller runs when `NDR_POLL_TENANT_API_KEY` is set. Not wired to a real production NDR feed beyond the sandbox/TMS list. |
-| M2 | Conversation agent (5 reason codes, 4 languages) | done | State machine + Gemini structured JSON (`detected_language/intent/extracted/abuse/reply_text`), rule guards (STOP/abuse/off-topic/no-promise), confirmation before write, address-on-file confirmation. |
-| M3 | TMS write-back (idempotent) | done | Deterministic idempotency key per (conversation, action, normalized payload); ledger row inserted before call; ambiguous/5xx -> read-after-write verify; STOP uses `/opt-out` only (never RTO). |
-| M4 | Persistence / audit | done | Postgres migrations, conversations/messages/state/agent_turns, actions ledger, event timeline, reminders, opt-outs, tms_call_logs. |
-| M5 | Ops console | partial | Login, list/filter, detail timeline, takeover/pause, human reply, handback, metrics. No real-time SSE (UI polling/manual refresh); no per-brand config UI. |
-| M6 | Deploy | partial | Render deploy + `/healthz`. Free tier cold starts possible. |
-| G1 | Eval harness/report | partial | `scripts/replay-samples.ts` replays `docs/source/sample_conversations.jsonl`; `--report` writes `docs/eval-report.md` (not committed here; generate with the command). |
-| G2 | Safety/PII | done | PII masked before LLM prompt/logging; no raw phone stored (HMAC hash in opt-out registry); ops detail masks street address by field name and masks phones; STOP never triggers RTO; no refund/discount promises. |
-| Bonus | Reminders | done | One reminder per conversation, claimed/locked, rechecked before send, marks ops follow-up; cancelled on resolve/opt-out/handover. |
-| Bonus | Chaos harness | partial | Local in-memory harness (`scripts/chaos.ts`) for timeout/idempotency/restart cases; not a production fault-injection system. |
-| Bonus | Per-brand config | not done | `brand_configs` table exists (migration) but no runtime per-brand config wiring/UI. |
-| Bonus | Real WhatsApp / voice | not done | Web chat demo only; no WhatsApp/voice integration. |
+| ID | Requirement | Status | Where / notes |
+|---|---|---|---|
+| M1 | Discovery note | done | `docs/discovery.md` (users, process, metrics with baselines, scope, risks, week-1 plan) |
+| M2 | TMS integration | done | `src/tms/*`: token-bucket limiter (30 per minute), retry with backoff and jitter on 5xx / 429, pagination, an idempotency key on every write, read-after-write verification on lost responses; webhook and polling ingestion deduplicated by NDR id |
+| M3 | Conversation agent | done | 5 reason codes, 4 languages and scripts; code-owned state machine; one question at a time; explicit confirmation before any write; one reminder; refusal and abuse closed politely; Sunday requests get a proposal for the next valid day |
+| M4 | Write-back and timeline | done | `actions_ledger` (one logical action per conversation and action type, inserted before the TMS call), per-shipment `event_timeline`; STOP calls `/opt-out` only |
+| M5 | Ops console | done | `/ops`: live list (5 s refresh) with filters, conversation view with timeline and ledger, takeover / human reply / hand back, metrics. No SSE and no per-brand UI |
+| M6 | Safety | done | PII masked before any LLM prompt and in logs; no refund or discount promises; durable STOP registry (HMAC hash, no raw phone); outbound guard blocks confirmation claims unless a write succeeded |
+| G1 | Eval harness | done | `scripts/replay-samples.ts` replays the 300 sample conversations; report in `docs/eval-report.md` (accuracy by language and reason code, token cost in INR) |
+| G2 | Per-brand config | not done | the `brand_configs` table exists but behaviour is not driven by it |
+| Bonus | Pincode serviceability check | done | address writes require a valid, serviceable pincode (`GET /v1/pincodes/{pincode}`) |
+| Bonus | Replies in Tamil / Hindi script | done | replies follow the customer's language and script |
+| Bonus | Reminders, chaos harness | done | one reminder per conversation (claimed with row locks, re-checked before sending); chaos test: 61 concurrent attempts with random 500s, 429s and dropped responses produce exactly one reschedule |
+| Bonus | Voice call, real WhatsApp | not done | web chat only |
 
 ## Known limitations (honest)
 
-- **Contact rate metric:** uses `attempted_at` only where present; denominator is conversations in range, so missing `attempted_at` cannot count as within-30-min. The sandbox NDR dates are historical, so this metric is indicative, not a live SLA clock.
-- **In-process locking:** per-conversation lock/queue is in-process only (single instance). It prevents double-write races within one process but not across multiple instances.
-- **Free-tier limits:** Render free tier can cold-start; Gemini free quota/rate limits can cause fallbacks/handover.
-- **No real WhatsApp / voice:** demo is web chat (`/chat`); no WhatsApp Business API, no voice calls.
-- **Per-brand config not done:** schema exists, but behavior is not driven by per-brand runtime config/UI.
-- **Replay scoring:** action/outcome-focused; it scores final action, not wording. The replay uses clean scripted customers; hidden/adversarial tests may be harder.
+- **Contact-rate metric:** it counts only conversations whose NDR has an `attempted_at`; sandbox NDR dates are historical, so the demo value is indicative, not a live SLA clock.
+- **Replay depends on the weekday:** sample customers say "tomorrow" and Sundays are not bookable. The agent proposes the next valid day, but results can vary with the day the replay runs; use `--today` to pin the date. Scoring covers the final action only, not wording, and the sample customers are clean and scripted, so hidden tests may be harder.
+- **In-process locking and reminder worker:** safe for a single instance; running several instances would need a database lease or queue.
+- **Free-tier limits:** Render free tier cold-starts; the Gemini free quota can force fallbacks (templated replies and handover).
+- **Ops privacy:** the ops API masks phone numbers and the street address fields (`line1`, `landmark`); city, pincode, date and slot are visible to authenticated ops users. PII is masked before every LLM prompt and in all logs.
+- **No real WhatsApp or voice**, and **no per-brand runtime configuration**.
 
 ## AI usage
 
-See [docs/AI_USAGE.md](docs/AI_USAGE.md) for the honest log (what AI wrote, what was reviewed, and bugs caught by real-Postgres/PGlite tests and reviews).
+See [docs/AI_USAGE.md](docs/AI_USAGE.md) for the honest log: what AI wrote, what I reviewed, and the bugs that real-Postgres tests, PGlite migration tests and code reviews caught.
