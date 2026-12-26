@@ -188,9 +188,12 @@ export function registerOpsRoutes(app: FastifyInstance, deps: OpsDeps): void {
       deps.repo.listTimeline(conv.awb, conv.tenantKey),
       deps.repo.listActionLedger(id),
     ]);
-    // Extracted fields are returned as stored; the ops web view applies the
-    // display policy (street address masked, city/pincode and dates shown).
+    // Mask street address fields on the server by field name (never send raw
+    // line1/landmark to the browser). Keep city/pincode/date/slot unmasked.
     const collected = { ...(state?.collected ?? {}) };
+    for (const k of ["line1", "landmark"] as const) {
+      if (typeof collected[k] === "string" && collected[k]) collected[k] = "******";
+    }
     return reply.code(200).send({
       conversation: maskConversationForOps(conv),
       messages: messages.map(maskMessageForOps),

@@ -101,6 +101,45 @@ describe("ops endpoints", () => {
     expect(Array.isArray(d.ledger)).toBe(true);
   });
 
+  it("masks street address (line1/landmark) by field name but keeps city/pincode/date/slot and masks phones", async () => {
+    const { app, fake, repo } = await setup();
+    fake.validApiKey = "tms_test_key_1";
+    fake.seedNdr({
+      ndr_id: "N1",
+      awb: "A1",
+      brand: "Wakefit",
+      reason_code: "ADDRESS_ISSUE",
+      customer: { name: "Kavya", phone: "9167021521", preferred_language: "en" },
+      address: { line1: "Flat 302, Shanti Apartments", landmark: "SBI ATM", city: "Bengaluru", pincode: "560038" },
+    });
+    const start = await app.inject({ method: "POST", url: "/api/eval/conversations", payload: { awb: "A1", tms_api_key: "tms_test_key_1" } });
+    const { conversation_id } = start.json();
+    // Seed date/slot into collected (as agent would) to confirm they stay unmasked.
+    const st: any = (repo as any).agentStates.get(conversation_id);
+    st.collected = { ...(st.collected ?? {}), date: "2026-12-26", slot: "morning" };
+    (repo as any).agentStates.set(conversation_id, st);
+
+    const cookie = await login(app);
+    const detail = await app.inject({ method: "GET", url: `/api/ops/conversations/${conversation_id}`, headers: { cookie } });
+    expect(detail.statusCode).toBe(200);
+    const d = detail.json();
+    const raw = JSON.stringify(d);
+    // raw street address must never be sent to browser
+    expect(raw).not.toContain("Flat 302, Shanti Apartments");
+    expect(raw).not.toContain("SBI ATM");
+    expect(d.state.collected.line1).toBe("******");
+    expect(d.state.collected.landmark).toBe("******");
+    // city/pincode/date/slot remain visible
+    expect(d.state.collected.city).toBe("Bengaluru");
+    expect(d.state.collected.pincode).toBe("560038");
+    expect(d.state.collected.date).toBe("2026-12-26");
+    expect(d.state.collected.slot).toBe("morning");
+    // phone masking still applies in messages
+    for (const m of d.messages) {
+      expect(String(m.text)).not.toContain("9167021521");
+    }
+  });
+
   it("takeover pauses agent and stores customer messages without agent reply; handback resumes", async () => {
     const { app, fake, repo } = await setup();
     fake.validApiKey = "tms_test_key_1";
