@@ -140,4 +140,32 @@ describe("chat route: ADDRESS_ISSUE day+slot must not resolve without address", 
     expect(tmsWrites(fake).filter((c) => c.url.includes("/reattempt"))).toHaveLength(1);
     expect((await repo.getConversation(convId))?.status).toBe("resolved");
   });
+
+  it("negation + valid day and slot keeps asking for a corrected address; 'Haan' then writes nothing to TMS", async () => {
+    const { fake, repo, app, convId } = await setup([
+      llmJson({ detected_language: "hinglish", intent: "reattempt", extracted: { date: "2026-12-26", slot: "morning" }, reply_text: "Theek hai" }),
+      llmJson({ detected_language: "hinglish", intent: "other", reply_text: "Theek hai" }),
+    ], "AWB-AI4");
+
+    // A negation of the address on file plus a valid day and slot: the day/slot are kept,
+    // but the negation must not count as an address-on-file confirmation.
+    const r1 = await app.inject({ method: "POST", url: `/api/chat/conversations/${convId}/messages`, payload: { text: "kal subah aa jao, not the same address" } });
+    expect(r1.statusCode).toBe(200);
+    const t1 = replyText(r1);
+    // The agent asks for a corrected address (or explicit on-file confirmation) instead of
+    // offering a reattempt confirmation.
+    expect(t1).toContain("Maine 2026-12-26 (morning) reattempt ke liye note kar liya hai");
+    expect(t1).toContain("file wala address sahi hai");
+    expect(t1).not.toMatch(/reattempt confirm karoon/);
+    const st = await repo.getAgentState(convId);
+    expect(st?.pendingAction).toBeNull();
+    expect(st?.collected).toMatchObject({ date: "2026-12-26", slot: "morning" });
+    expect(tmsWrites(fake)).toHaveLength(0);
+
+    // A short acknowledgement afterwards must not confirm the reattempt either.
+    const r2 = await app.inject({ method: "POST", url: `/api/chat/conversations/${convId}/messages`, payload: { text: "Haan" } });
+    expect(r2.statusCode).toBe(200);
+    expect(tmsWrites(fake).filter((c) => c.url.includes("/reattempt"))).toHaveLength(0);
+    expect((await repo.getConversation(convId))?.status).not.toBe("resolved");
+  });
 });
