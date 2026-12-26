@@ -6,6 +6,10 @@ import type { ConversationRecord } from "../src/db/repo.js";
 import { encryptTmsKeyForConversation } from "../src/lib/tmsKeyStore.js";
 
 const SECRET = "chaos-test-secret-32-chars-minimum!!";
+const d = new Date(Date.now() + 5.5 * 3600_000); // tomorrow in IST; Monday if tomorrow is a Sunday
+d.setUTCDate(d.getUTCDate() + 1);
+if (d.getUTCDay() === 0) d.setUTCDate(d.getUTCDate() + 1);
+const DATE = d.toISOString().slice(0, 10);
 
 async function main() {
   const fake = new FakeTmsServer({
@@ -45,7 +49,7 @@ async function main() {
       state: "ready_to_write",
       reasonCode: "CUSTOMER_NOT_REACHABLE",
       language: "en",
-      collected: { date: "2026-12-24", slot: "morning" },
+      collected: { date: DATE, slot: "morning" },
       pendingAction: "reattempt",
       askedFor: null,
       pincodeRetries: 0,
@@ -74,12 +78,12 @@ async function main() {
       const freshConv = (await repo.getConversation(conv.id)) as ConversationRecord;
       try {
         return await executeWriteback(
-          { repo, tmsRegistry, encryptionSecret: SECRET, now: () => new Date("2026-12-23T10:00:00Z") },
+          { repo, tmsRegistry, encryptionSecret: SECRET, now: () => new Date() },
           {
             conversation: freshConv,
-            state: { reasonCode: freshConv.reasonCode, language: "en", phase: "ready_to_write", collected: { date: "2026-12-24", slot: "morning" }, pendingAction: "reattempt", askedFor: null, pincodeRetries: 0, redirectCount: 0, optedOut: false, handedOver: false },
+            state: { reasonCode: freshConv.reasonCode, language: "en", phase: "ready_to_write", collected: { date: DATE, slot: "morning" }, pendingAction: "reattempt", askedFor: null, pincodeRetries: 0, redirectCount: 0, optedOut: false, handedOver: false },
             outcomeAction: "reattempt",
-            collected: { date: "2026-12-24", slot: "morning" },
+            collected: { date: DATE, slot: "morning" },
           },
         );
       } catch (err) {
@@ -92,12 +96,12 @@ async function main() {
   fake.clearFault("POST", `/v1/shipments/${awb}/reattempt`);
   const freshConv = (await repo.getConversation(conv.id)) as ConversationRecord;
   await executeWriteback(
-    { repo, tmsRegistry, encryptionSecret: SECRET, now: () => new Date("2026-12-23T10:00:00Z") },
+    { repo, tmsRegistry, encryptionSecret: SECRET, now: () => new Date() },
     {
       conversation: freshConv,
-      state: { reasonCode: freshConv.reasonCode, language: "en", phase: "ready_to_write", collected: { date: "2026-12-24", slot: "morning" }, pendingAction: "reattempt", askedFor: null, pincodeRetries: 0, redirectCount: 0, optedOut: false, handedOver: false },
+      state: { reasonCode: freshConv.reasonCode, language: "en", phase: "ready_to_write", collected: { date: DATE, slot: "morning" }, pendingAction: "reattempt", askedFor: null, pincodeRetries: 0, redirectCount: 0, optedOut: false, handedOver: false },
       outcomeAction: "reattempt",
-      collected: { date: "2026-12-24", slot: "morning" },
+      collected: { date: DATE, slot: "morning" },
     },
   ).catch(() => undefined);
 
@@ -112,15 +116,15 @@ async function main() {
     result_statuses: results.reduce((acc: Record<string, number>, r: any) => { const k = String(r?.status ?? "null"); acc[k] = (acc[k] ?? 0) + 1; return acc; }, {}),
   }, null, 2));
 
-  if (applied.length > 1) {
-    console.error(`FAIL: expected at most 1 applied reschedule, got ${applied.length}`);
+  if (applied.length !== 1) {
+    console.error(`FAIL: expected exactly 1 applied reschedule, got ${applied.length}`);
     process.exit(1);
   }
   if (!ledger) {
     console.error("FAIL: missing ledger row");
     process.exit(1);
   }
-  console.log("PASS: no shipment got two reschedules");
+  console.log("PASS: exactly one reschedule");
   await fake.stop();
 }
 
