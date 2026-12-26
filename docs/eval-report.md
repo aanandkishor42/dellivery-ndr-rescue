@@ -40,7 +40,7 @@ Formula: totalCostInr = Σ (promptTokens/1e6 × LLM_PRICE_INPUT_PER_M + completi
 
 ## Honest notes
 - The first 20 conversations were used while fixing bugs.
-- 280 were never used for tuning.
+- The other 280 were not used for tuning until 26 Dec, when a Saturday run scored 253/300 (47 customers asked for "tomorrow", a Sunday). That led to the "propose the next valid day" fix, and this report is the run after it.
 - Scoring covers the final action only, not wording.
 - The replay uses clean scripted customers, so hidden tests may be harder.
 - sample customers use relative days; Sundays are not bookable, so results depend on the weekday of the run

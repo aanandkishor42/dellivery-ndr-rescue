@@ -131,8 +131,9 @@ The Postgres integration tests run only when `TEST_DATABASE_URL` points to a dis
 - **Replay depends on the weekday:** sample customers say "tomorrow" and Sundays are not bookable. The agent proposes the next valid day, but results can vary with the day the replay runs; use `--today` to pin the date. Scoring covers the final action only, not wording, and the sample customers are clean and scripted, so hidden tests may be harder.
 - **In-process locking and reminder worker:** safe for a single instance; running several instances would need a database lease or queue.
 - **Free-tier limits:** Render free tier cold-starts; the Gemini free quota can force fallbacks (templated replies and handover).
-- **Ops privacy:** the ops API masks phone numbers and the street address fields (`line1`, `landmark`); city, pincode, date and slot are visible to authenticated ops users. PII is masked before every LLM prompt and in all logs.
 - **No real WhatsApp or voice**, and **no per-brand runtime configuration**.
+- **Ops privacy:** the ops API masks phone numbers and the extracted street address fields (`line1`, `landmark`). Names and anything typed in the chat messages are visible to logged-in ops users. PII is masked before every LLM prompt and in logs.
+- **Address fixes do not book a delivery:** an address update is written to the TMS, but the shipment stays in NDR until a reattempt is scheduled. Asking for a day and slot right after the address update is the next step.
 
 ## AI usage
 
