@@ -35,4 +35,5 @@ These were real issues caught during development/review:
 - Claude rewrote the home, chat and ops pages (`web/src/App.jsx`, `web/src/styles.css`, `web/src/labels.js`) and moved ops masking into `src/ops/mask.ts`, with tests.
 - That review found a real leak: the ops API returned the raw street address inside ledger rows, and unmasked text in list previews. A new route test failed on the old code and passes now.
 - It also found that the chaos test used a fixed date that had passed, so it reported PASS with 0 bookings. It now uses a relative date and requires exactly 1.
-- The agent, TMS client, write-back and database code were not changed in this pass.
+- I then found, by testing the live chat by hand, that STOP was ignored after a booking, a handover or an ops takeover: the "already handled" check ran before the STOP check. Claude fixed it in `src/writeback/lateStop.ts`; 8 new tests failed on the old code and pass now.
+- The agent state machine, TMS client and database code were not changed in this pass.

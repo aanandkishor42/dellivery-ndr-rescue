@@ -24,6 +24,7 @@ import { maskForPrompt } from "../lib/piiPrompt.js";
 import { customerHashFromNdrItem } from "../lib/optOut.js";
 import { emptyUsage } from "../llm/types.js";
 import { executeWriteback, isTerminalConversationStatus, alreadyHandledReply, honestUnknownReply } from "../writeback/execute.js";
+import { handleLateStop } from "../writeback/lateStop.js";
 import type { Env } from "../env.js";
 
 type ChatDeps = {
@@ -215,6 +216,26 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
         } catch { /* still return no messages */ }
         return reply.code(200).send({ messages: [] });
       }
+
+      // STOP is honoured before any "already handled" or takeover-silence branch.
+      let stopReply: string | null;
+      try {
+        stopReply = await handleLateStop(
+          {
+            repo: deps.repo,
+            tmsRegistry: deps.tmsRegistry,
+            encryptionSecret: deps.env.TMS_KEY_ENCRYPTION_SECRET,
+            optOutHashSecret: deps.env.OPT_OUT_HASH_SECRET,
+            now: () => deps.now?.() ?? new Date(),
+          },
+          conv,
+          stateFromRecord(await deps.repo.getAgentState(id), conv),
+          text,
+        );
+      } catch {
+        return errorJson(reply, 500, "INTERNAL", "Could not process the opt-out");
+      }
+      if (stopReply !== null) return reply.code(200).send({ messages: [{ text: stopReply, role: "agent" }] });
 
       const language = normalizeLanguage(conv.language);
 
