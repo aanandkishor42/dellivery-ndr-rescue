@@ -4,20 +4,18 @@
 
 ```mermaid
 flowchart LR
-  TMS[TMS sandbox API] -->|poll (optional) / webhook POST| ING[Ingestion\nNDR poller + /api/ndr/webhook]
-  ING --> DB[(Postgres)]
-  TMS -->|list NDR / shipment| ORCH[Conversation orchestrator\nFastify routes + state machine]
-  CUST[Customer web chat /chat] --> ORCH
-  EVAL[Eval hook\nPOST /api/eval/conversations] --> ORCH
-  ORCH -->|structured JSON prompt| LLM[Gemini LLM\n(PII-masked prompt)]
+  TMS["TMS sandbox API"] -->|"poll or webhook"| ING["Ingestion: NDR poller and /api/ndr/webhook"]
+  ING --> DB[("Postgres")]
+  CUST["Customer web chat /chat"] --> ORCH["Conversation orchestrator: Fastify routes and state machine"]
+  EVAL["Eval hooks: /api/eval/conversations and /messages"] --> ORCH
+  ORCH -->|"structured JSON prompt"| LLM["Gemini LLM (PII-masked prompt)"]
   LLM --> ORCH
-  ORCH -->|confirm + execute| WB[Write-back executor]
-  WB -->|idempotent TMS calls| TMS
+  ORCH -->|"confirmed outcome"| WB["Write-back executor"]
+  WB -->|"idempotent TMS calls"| TMS
   WB --> DB
   ORCH --> DB
-  REM[Reminder worker] --> DB
-  REM -->|one follow-up message| DB
-  OPS[Ops console /ops] --> API[Ops API]
+  REM["Reminder worker"] --> DB
+  OPS["Ops console /ops"] --> API["Ops API"]
   API --> DB
 ```
 
@@ -96,7 +94,7 @@ Special guards (all reason codes): explicit STOP/opt-out -> local opt-out + TMS 
 
 - **Key:** `deterministicIdempotencyKey(conversationId, actionType, normalizedPayload)` = `ndr-<actionType>-<sha256(canonical json)[0..32)>`. Same normalized action => same key. The key is also sent as the TMS `Idempotency-Key`.
 - **Ledger gate:** a row is inserted in `actions_ledger` (`pending`) *before* the TMS call. There is one logical action per `(conversation_id, action_type)` (unique index) and the row stores the idempotency key as `id`.
-- **Why a different idempotency key can still reschedule (and why the ledger is the gate):** if a previous attempt is **definitively failed** (clear 4xx) and the customer corrects the payload, the normalized payload changes => a **different** idempotency key is produced. The code allows this corrected retry by resetting the same logical ledger row to `pending` with the new key. This is intentional (corrected retry), but the **ledger row is the gate**: there is still only one logical action row per conversation+action, and `succeeded`/`unknown` rows are never re-sent blindly. A failed row with the *same* payload/key is also not re-sent.
+- **Why the idempotency key alone is not enough (observed in the sandbox):** the TMS deduplicates only when the same `Idempotency-Key` is sent. Without a key, two identical reattempt calls created two `REATTEMPT_SCHEDULED` entries; with a different key and a different payload the TMS rescheduled again. So correctness cannot rely on the key. The `actions_ledger` allows one logical action per `(conversation_id, action_type)`: the row is written before the call, and a `succeeded` or `unknown` row is never sent again. The one deliberate exception is a definitive 4xx rejection (for example a bad date): the customer may correct the payload, and the same ledger row is reset to `pending` with a new key.
 - **Ambiguity:** timeout/5xx/network drop after send = ambiguous. The executor does read-after-write verification (`getShipment` and checks the expected field). If verified landed -> mark `succeeded` and close; if not verified -> mark `unknown`, hand over, send an honest "noted, team will confirm" reply. No blind resend.
 - **Duplicate requests:** existing `succeeded` => "already handled"; existing `unknown`/same-failed => verify then either confirm or hand over (no duplicate write).
 
