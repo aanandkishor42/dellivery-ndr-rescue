@@ -30,3 +30,9 @@ These were real issues caught during development/review:
 
 - No `.env` secrets/values are recorded here (env var names only in docs).
 - `docs/eval-report.md` is generated separately by the replay command; it is not hand-edited/generated in this docs change.
+## Final UI and privacy pass (26 December)
+
+- Claude rewrote the home, chat and ops pages (`web/src/App.jsx`, `web/src/styles.css`, `web/src/labels.js`) and moved ops masking into `src/ops/mask.ts`, with tests.
+- That review found a real leak: the ops API returned the raw street address inside ledger rows, and unmasked text in list previews. A new route test failed on the old code and passes now.
+- It also found that the chaos test used a fixed date that had passed, so it reported PASS with 0 bookings. It now uses a relative date and requires exactly 1.
+- The agent, TMS client, write-back and database code were not changed in this pass.

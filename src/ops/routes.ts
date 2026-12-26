@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { ConversationRepo, HealthChecker } from "../db/repo.js";
 import type { Env } from "../env.js";
 import { opsEnabled } from "../env.js";
-import { maskForPrompt } from "../lib/piiPrompt.js";
+import { ledgerForOps, maskDetail, maskMessageText, maskPreview, nameFromGreeting, type KnownPii } from "./mask.js";
 
 type OpsDeps = {
   repo: ConversationRepo & HealthChecker;
@@ -61,23 +61,6 @@ function getCookie(req: FastifyRequest, name: string): string | null {
   return null;
 }
 
-function maskPhoneLike(text: string): string {
-  // mask long digit sequences (phones) except last 2
-  return text.replace(/\b(\+?\d[\d\s-]{6,}\d)\b/g, (m) => {
-    const digits = m.replace(/\D/g, "");
-    if (digits.length < 6) return m;
-    return "******" + digits.slice(-2);
-  });
-}
-
-function maskName(name: string | null | undefined): string | null {
-  if (!name) return null;
-  const trimmed = name.trim();
-  if (!trimmed) return null;
-  const parts = trimmed.split(/\s+/);
-  return parts[0] ? parts[0][0] + "***" : "***";
-}
-
 function maskConversationForOps(c: any) {
   return {
     ...c,
@@ -87,11 +70,8 @@ function maskConversationForOps(c: any) {
   };
 }
 
-function maskMessageForOps(m: any) {
-  return {
-    ...m,
-    text: maskPhoneLike(String(m.text ?? "")),
-  };
+function maskMessageForOps(m: any, known: KnownPii = {}) {
+  return { ...m, tenantKey: undefined, text: maskMessageText(String(m.text ?? ""), known) };
 }
 
 export function registerOpsRoutes(app: FastifyInstance, deps: OpsDeps): void {
@@ -173,7 +153,7 @@ export function registerOpsRoutes(app: FastifyInstance, deps: OpsDeps): void {
       dateTo: q.dateTo || undefined,
       limit: q.limit ? Number(q.limit) : 200,
     });
-    return reply.code(200).send({ conversations: rows.map(maskConversationForOps) });
+    return reply.code(200).send({ conversations: rows.map((r: any) => ({ ...maskConversationForOps(r), lastMessageText: maskPreview(r.lastMessageText) })) });
   });
 
   app.get("/api/ops/conversations/:id", async (request, reply) => {
@@ -188,6 +168,11 @@ export function registerOpsRoutes(app: FastifyInstance, deps: OpsDeps): void {
       deps.repo.listTimeline(conv.awb, conv.tenantKey),
       deps.repo.listActionLedger(id),
     ]);
+    // Known PII for this conversation, so it can also be masked inside message text.
+    const known: KnownPii = {
+      name: messages.map((m: any) => nameFromGreeting(String(m.text ?? ""))).find(Boolean) ?? null,
+      address: [state?.collected, ...ledger.map((a: any) => a.normalizedPayload)].flatMap((f: any) => [f?.line1, f?.landmark]),
+    };
     // Mask street address fields on the server by field name (never send raw
     // line1/landmark to the browser). Keep city/pincode/date/slot unmasked.
     const collected = { ...(state?.collected ?? {}) };
@@ -196,10 +181,10 @@ export function registerOpsRoutes(app: FastifyInstance, deps: OpsDeps): void {
     }
     return reply.code(200).send({
       conversation: maskConversationForOps(conv),
-      messages: messages.map(maskMessageForOps),
+      messages: messages.map((m: any) => maskMessageForOps(m, known)),
       state: state ? { ...state, collected } : null,
-      timeline,
-      ledger,
+      timeline: timeline.map((e) => ({ ...e, detail: maskDetail(e.detail, known) })),
+      ledger: ledger.map(ledgerForOps),
     });
   });
 

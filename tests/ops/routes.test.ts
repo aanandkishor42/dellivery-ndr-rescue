@@ -140,6 +140,28 @@ describe("ops endpoints", () => {
     }
   });
 
+  it("never sends a raw street address or customer name after an address update", async () => {
+    const { app, fake, repo } = await setup();
+    fake.validApiKey = "tms_test_key_1";
+    fake.seedNdr({ ndr_id: "N1", awb: "A1", brand: "Wakefit", reason_code: "ADDRESS_ISSUE", customer: { name: "Kavya Sharma", phone: "9167021521", preferred_language: "en" } });
+    const start = await app.inject({ method: "POST", url: "/api/eval/conversations", payload: { awb: "A1", tms_api_key: "tms_test_key_1" } });
+    const { conversation_id } = start.json();
+    const conv: any = await repo.getConversation(conversation_id);
+    const payload = { line1: "Flat 302, Shanti Apartments", landmark: "SBI ATM", city: "Bengaluru", pincode: "560038" };
+    await repo.appendMessage({ conversationId: conversation_id, tenantKey: conv.tenantKey, role: "customer", text: "Flat 302, Shanti Apartments, SBI ATM, Bengaluru 560038", language: "en" });
+    await repo.insertActionLedgerPending({ id: "k1", tenantKey: conv.tenantKey, conversationId: conversation_id, awb: "A1", actionType: "address_update", normalizedPayload: payload, status: "pending" });
+
+    await repo.appendTimelineEvent({ tenantKey: conv.tenantKey, conversationId: conversation_id, awb: "A1", eventType: "customer_message", detail: { masked: "Flat 302, Shanti Apartments, SBI ATM" } });
+
+    const cookie = await login(app);
+    const detail = await app.inject({ method: "GET", url: `/api/ops/conversations/${conversation_id}`, headers: { cookie } });
+    const list = await app.inject({ method: "GET", url: "/api/ops/conversations", headers: { cookie } });
+    for (const body of [detail.body, list.body]) {
+      for (const hidden of ["Shanti", "SBI ATM", "Kavya", "Sharma", conv.tenantKey]) expect(body).not.toContain(hidden);
+    }
+    expect(detail.json().ledger[0].summary.pincode).toBe("560038");
+  });
+
   it("takeover pauses agent and stores customer messages without agent reply; handback resumes", async () => {
     const { app, fake, repo } = await setup();
     fake.validApiKey = "tms_test_key_1";

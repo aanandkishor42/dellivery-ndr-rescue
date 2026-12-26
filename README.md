@@ -116,7 +116,7 @@ The Postgres integration tests run only when `TEST_DATABASE_URL` points to a dis
 | M2 | TMS integration | done | `src/tms/*`: token-bucket limiter (30 per minute), retry with backoff and jitter on 5xx / 429, pagination, an idempotency key on every write, read-after-write verification on lost responses; webhook and polling ingestion deduplicated by NDR id |
 | M3 | Conversation agent | done | 5 reason codes, 4 languages and scripts; code-owned state machine; one question at a time; explicit confirmation before any write; one reminder; refusal and abuse closed politely; Sunday requests get a proposal for the next valid day |
 | M4 | Write-back and timeline | done | `actions_ledger` (one logical action per conversation and action type, inserted before the TMS call), per-shipment `event_timeline`; STOP calls `/opt-out` only |
-| M5 | Ops console | done | `/ops`: live list (5 s refresh) with filters, conversation view with timeline and ledger, takeover / human reply / hand back, metrics. No SSE and no per-brand UI |
+| M5 | Ops console | done | `/ops`: live list (5 s refresh) with dropdown filters, conversation view with timeline and TMS actions, takeover / human reply / hand back, metrics. No SSE and no per-brand UI |
 | M6 | Safety | done | PII masked before any LLM prompt and in logs; no refund or discount promises; durable STOP registry (HMAC hash, no raw phone); outbound guard blocks confirmation claims unless a write succeeded |
 | G1 | Eval harness | done | `scripts/replay-samples.ts` replays the 300 sample conversations; report in `docs/eval-report.md` (accuracy by language and reason code, token cost in INR) |
 | G2 | Per-brand config | not done | the `brand_configs` table exists but behaviour is not driven by it |
@@ -132,7 +132,7 @@ The Postgres integration tests run only when `TEST_DATABASE_URL` points to a dis
 - **In-process locking and reminder worker:** safe for a single instance; running several instances would need a database lease or queue.
 - **Free-tier limits:** Render free tier cold-starts; the Gemini free quota can force fallbacks (templated replies and handover).
 - **No real WhatsApp or voice**, and **no per-brand runtime configuration**.
-- **Ops privacy:** the ops API masks phone numbers and the extracted street address fields (`line1`, `landmark`). Names and anything typed in the chat messages are visible to logged-in ops users. PII is masked before every LLM prompt and in logs.
+- **Ops privacy:** the server masks phone numbers, customer names, the street address fields, and any address the agent has recognised, including inside chat messages, the timeline and TMS actions. An address the agent could not recognise stays visible, so the ops team can still help. PII is masked before every LLM prompt and in logs.
 - **Address fixes do not book a delivery:** an address update is written to the TMS, but the shipment stays in NDR until a reattempt is scheduled. Asking for a day and slot right after the address update is the next step.
 
 ## AI usage
