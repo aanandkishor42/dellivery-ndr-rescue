@@ -188,12 +188,9 @@ export function registerOpsRoutes(app: FastifyInstance, deps: OpsDeps): void {
       deps.repo.listTimeline(conv.awb, conv.tenantKey),
       deps.repo.listActionLedger(id),
     ]);
-    // mask extracted fields for display (default masked)
+    // Extracted fields are returned as stored; the ops web view applies the
+    // display policy (street address masked, city/pincode and dates shown).
     const collected = { ...(state?.collected ?? {}) };
-    for (const k of Object.keys(collected)) {
-      const v = collected[k];
-      if (typeof v === "string") collected[k] = maskPhoneLike(v);
-    }
     return reply.code(200).send({
       conversation: maskConversationForOps(conv),
       messages: messages.map(maskMessageForOps),

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Routes, Route, Link } from 'react-router-dom'
 import { api } from './api.js'
+import { displayCollected } from './opsFields.js'
 
 function fmt(iso) {
   if (!iso) return '-'
@@ -163,8 +164,8 @@ function ConversationDetail({ id, onChanged }) {
           </div>
         </div>
         <div>
-          <h4>Extracted fields (masked by default)</h4>
-          <pre>{JSON.stringify(s.collected || {}, null, 2)}</pre>
+          <h4>Extracted fields (street address masked; city/pincode/dates shown)</h4>
+          <pre>{JSON.stringify(displayCollected(s.collected || {}), null, 2)}</pre>
           <h4>State</h4>
           <pre>{JSON.stringify({ phase: s.state, pendingAction: s.pendingAction, askedFor: s.askedFor, outcomeAction: s.outcomeAction, outcomeStatus: s.outcomeStatus, writebackStatus: s.writebackStatus, handedOver: s.handedOver, opsPaused: s.opsPaused, optedOut: s.optedOut }, null, 2)}</pre>
         </div>
