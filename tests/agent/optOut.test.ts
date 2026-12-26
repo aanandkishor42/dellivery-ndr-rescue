@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { AgentLlmClient } from "../../src/agent/llmClient.js";
 import { initialAgentState, runAgentTurn } from "../../src/agent/stateMachine.js";
+import { detectOptOut } from "../../src/agent/guards.js";
 import { FakeLlmProvider, llmJson } from "../helpers/fakeLlm.js";
 
 const pincodeChecker = async () => ({ valid: true, serviceable: true });
@@ -55,6 +56,31 @@ describe("pre-LLM multilingual guards", () => {
     expect(result.state.phase).not.toBe("closed_opted_out");
     expect(result.outcome.action).not.toBe("opt_out");
     expect(result.replyText).not.toMatch(/Understood\. You will not receive any more messages/);
+  });
+
+  it("detectOptOut phrase table: explicit opt-outs match, negations and 'stop it' do not", () => {
+    const cases: Array<[string, boolean]> = [
+      // Explicit opt-outs must still match.
+      ["STOP", true],
+      ["stop", true],
+      ["Unsubscribe", true],
+      ["unsubscribe me", true],
+      ["band karo", true],
+      ["mat bhejo", true],
+      ["நிறுத்து", true],
+      ["stop bhejna band karo", true],
+      // Negations and "stop it" mean keep going.
+      ["don't stop", false],
+      ["do not stop", false],
+      ["not stop", false],
+      ["stop it", false],
+      ["don't stop wasting my time", false], // abuse, not opt-out
+      ["please continue", false],
+      ["ok", false],
+    ];
+    for (const [text, expected] of cases) {
+      expect({ text, result: detectOptOut(text) }, `detectOptOut(${JSON.stringify(text)})`).toEqual({ text, result: expected });
+    }
   });
 
   const abuses: Array<[string, string]> = [
