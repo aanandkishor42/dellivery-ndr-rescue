@@ -13,8 +13,9 @@ import {
 } from "../src/agent/stateMachine.js";
 import { normalizeLanguage } from "../src/conversations/opening.js";
 import { maskForPrompt, type KnownPii } from "../src/lib/piiPrompt.js";
-import { addUsage, emptyUsage, type TokenUsage } from "../src/llm/types.js";
+import { addUsage, emptyUsage } from "../src/llm/types.js";
 import type { PincodeChecker } from "../src/agent/validators.js";
+import { buildEvalReportMarkdown, parseArgs, pinnedIstNow, type SampleScore } from "./replayArgs.js";
 
 type Sample = {
   conversation_id: string;
@@ -34,57 +35,6 @@ type Sample = {
     expected_behaviour?: string | null;
   };
 };
-
-type Args = {
-  limit?: number;
-  offset: number;
-  delayMs: number;
-  id?: string;
-  verbose: boolean;
-  quiet: boolean;
-  report?: boolean;
-};
-
-function parseArgs(argv: string[]): Args {
-  const args: Args = { offset: 0, delayMs: 0, verbose: false, quiet: true };
-  for (let i = 0; i < argv.length; i++) {
-    const flag = argv[i];
-    if (flag === "--id") {
-      const id = argv[++i];
-      if (!id) throw new Error("--id requires a conversation id");
-      args.id = id;
-    } else if (flag === "--offset") {
-      const n = Number(argv[++i]);
-      if (!Number.isInteger(n) || n < 0) throw new Error("--offset must be a non-negative integer");
-      args.offset = n;
-    } else if (flag === "--limit") {
-      const n = Number(argv[++i]);
-      if (!Number.isInteger(n) || n <= 0) throw new Error("--limit must be a positive integer");
-      args.limit = n;
-    } else if (flag === "--delay-ms") {
-      const n = Number(argv[++i]);
-      if (!Number.isInteger(n) || n < 0) throw new Error("--delay-ms must be a non-negative integer");
-      args.delayMs = n;
-    } else if (flag === "--report") {
-      args.report = true;
-    } else if (flag === "--verbose") {
-      args.verbose = true;
-      args.quiet = false;
-    } else if (flag === "--quiet") {
-      args.quiet = true;
-      args.verbose = false;
-    } else if (flag === "--help" || flag === "-h") {
-      console.log(
-        "Usage: npx tsx scripts/replay-samples.ts " +
-          "[--id CONV001] [--verbose | --quiet] [--offset N] [--limit N] [--delay-ms N] [--report]",
-      );
-      process.exit(0);
-    } else {
-      throw new Error(`Unknown argument: ${flag}`);
-    }
-  }
-  return args;
-}
 
 // Local stand-in for GET /v1/pincodes/{pincode} in replay (same rule as the TMS sandbox).
 const localPincodeChecker: PincodeChecker = async (pincode) => {
@@ -109,93 +59,6 @@ function printBreakdown(title: string, rows: Array<{ key: string; ok: boolean }>
     const pct = ((g.ok / g.total) * 100).toFixed(1);
     console.log(`  ${key.padEnd(28)} ${String(g.ok).padStart(3)}/${String(g.total).padEnd(3)}  ${pct}%`);
   }
-}
-
-type SampleScore = {
-  conversation_id: string;
-  language: string;
-  reason_code: string;
-  gold: string;
-  predicted: string;
-  ok: boolean;
-};
-
-const RESCUED_ACTIONS = new Set(["reattempt", "address_update", "prepaid"]);
-
-function accuracySummary(scores: SampleScore[]): string {
-  const total = scores.length;
-  if (total === 0) return "n/a";
-  const ok = scores.filter((s) => s.ok).length;
-  return `${ok}/${total} (${((ok / total) * 100).toFixed(1)}%)`;
-}
-
-function buildEvalReportMarkdown(scores: SampleScore[], usage: TokenUsage, priceIn?: number, priceOut?: number): string {
-  const lines: string[] = [];
-  lines.push("# Eval report");
-  lines.push("");
-  lines.push(`Overall accuracy: ${accuracySummary(scores)}`);
-  lines.push("");
-
-  const langs = [...new Set(scores.map((s) => s.language))].sort();
-  lines.push("## Accuracy by language");
-  for (const l of langs) {
-    lines.push(`- ${l}: ${accuracySummary(scores.filter((s) => s.language === l))}`);
-  }
-  if (langs.length === 0) lines.push("- (none)");
-  lines.push("");
-
-  const reasons = [...new Set(scores.map((s) => s.reason_code))].sort();
-  lines.push("## Accuracy by reason code");
-  for (const r of reasons) {
-    lines.push(`- ${r}: ${accuracySummary(scores.filter((s) => s.reason_code === r))}`);
-  }
-  if (reasons.length === 0) lines.push("- (none)");
-  lines.push("");
-
-  const golds = [...new Set(scores.map((s) => s.gold))].sort();
-  const gots = [...new Set(scores.map((s) => s.predicted))].sort();
-  lines.push("## Confusion matrix (gold vs got)");
-  lines.push("| gold | " + gots.join(" | "));
-  lines.push("| --- | " + gots.map(() => "---").join(" | ") + " |");
-  for (const g of golds) {
-    lines.push(`| ${g} | ` + gots.map((x) => String(scores.filter((s) => s.gold === g && s.predicted === x).length)).join(" | ") + " |");
-  }
-  lines.push("");
-
-  lines.push("## Token usage");
-  lines.push(`- prompt tokens: ${usage.promptTokens}`);
-  lines.push(`- completion tokens: ${usage.completionTokens}`);
-  lines.push(`- total tokens: ${usage.totalTokens}`);
-  lines.push("");
-
-  const hasPricing = typeof priceIn === "number" && typeof priceOut === "number";
-  const rescuedCount = scores.filter((s) => RESCUED_ACTIONS.has(s.gold)).length;
-  lines.push("## INR cost");
-  if (!hasPricing) {
-    lines.push("price not configured");
-  } else {
-    const totalCostInr =
-      (usage.promptTokens / 1_000_000) * (priceIn as number) +
-      (usage.completionTokens / 1_000_000) * (priceOut as number);
-    lines.push("Formula: totalCostInr = Σ (promptTokens/1e6 × LLM_PRICE_INPUT_PER_M + completionTokens/1e6 × LLM_PRICE_OUTPUT_PER_M)");
-    if (scores.length > 0) {
-      lines.push(`- INR cost per conversation: ${(totalCostInr / scores.length).toFixed(4)} (total ${totalCostInr.toFixed(4)})`);
-    }
-    if (rescuedCount > 0) {
-      lines.push(`- INR cost per rescued shipment: ${(totalCostInr / rescuedCount).toFixed(4)} (total ${totalCostInr.toFixed(4)})`);
-    } else {
-      lines.push("- INR cost per rescued shipment: n/a (no rescued shipments)");
-    }
-  }
-  lines.push("");
-
-  lines.push("## Honest notes");
-  lines.push("- The first 20 conversations were used while fixing bugs.");
-  lines.push("- 280 were never used for tuning.");
-  lines.push("- Scoring covers the final action only, not wording.");
-  lines.push("- The replay uses clean scripted customers, so hidden tests may be harder.");
-  lines.push("");
-  return lines.join("\n");
 }
 
 // Replay verbose output is PII-masked too, including state.collected and replies.
@@ -262,7 +125,13 @@ async function main(): Promise<void> {
     .trim()
     .split(/\r?\n/);
   const all = lines.map((l) => JSON.parse(l) as Sample);
-  const filtered = args.id ? all.filter((s) => s.conversation_id === args.id) : all.slice(args.offset);
+  const pinnedNow = args.today ? pinnedIstNow(args.today) : undefined;
+  const idSet = args.ids ? new Set(args.ids) : undefined;
+  const filtered = idSet
+    ? all.filter((s) => idSet.has(s.conversation_id))
+    : args.id
+      ? all.filter((s) => s.conversation_id === args.id)
+      : all.slice(args.offset);
   const samples = args.limit != null ? filtered.slice(0, args.limit) : filtered;
 
   const agentDeps = createAgentDeps(env, {
@@ -288,6 +157,7 @@ async function main(): Promise<void> {
   let correct = 0;
 
   console.log(`Replaying ${samples.length} sample conversations (delay ${args.delayMs}ms, ${args.verbose ? "verbose" : "quiet"})`);
+  if (args.today) console.log(`Pinned IST date: ${args.today} (now = ${pinnedNow!.toISOString()}, 12:00 IST)`);
   console.log("Primary/Fallback models come from LLM_MODEL / LLM_FALLBACK_MODEL.");
 
   for (const sample of samples) {
@@ -304,6 +174,7 @@ async function main(): Promise<void> {
         customerText: text,
         pincodeChecker: localPincodeChecker,
         knownPii: { city: sample.city },
+        now: pinnedNow,
       });
       state = res.state;
       results.push(res);
@@ -357,7 +228,7 @@ async function main(): Promise<void> {
   console.log(`  fallback turns: ${fallbackTurns}, human takeover turns: ${takenOverTurns}`);
 
   if (args.report) {
-    const md = buildEvalReportMarkdown(sampleScores, totalUsage, env.LLM_PRICE_INPUT_PER_M, env.LLM_PRICE_OUTPUT_PER_M);
+    const md = buildEvalReportMarkdown(sampleScores, totalUsage, env.LLM_PRICE_INPUT_PER_M, env.LLM_PRICE_OUTPUT_PER_M, args.today);
     const reportPath = path.join(root, "docs/eval-report.md");
     await fs.writeFile(reportPath, md, "utf8");
     console.log(`\nReport written to ${reportPath}`);
