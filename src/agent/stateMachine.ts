@@ -379,7 +379,9 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
     next.phase = "closed_abuse";
     return finish(TEMPLATES[replyLanguage].abuseClose, "close_politely", "closed");
   }
-  if (out.intent === "opt_out" || detectOptOut(customerText)) {
+  // A TMS opt-out happens only for an explicit opt-out phrase (detectOptOut).
+  // An LLM-only intent "opt_out" is not trusted: the turn is treated as unclear.
+  if (detectOptOut(customerText)) {
     next.phase = "closed_opted_out";
     next.optedOut = true;
     return finish(TEMPLATES[replyLanguage].optOut, "opt_out", "closed");

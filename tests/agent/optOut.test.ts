@@ -40,6 +40,23 @@ describe("pre-LLM multilingual guards", () => {
     expect(result.replyText).not.toMatch(/RTO|return|reason_code|CUSTOMER_/i);
   });
 
+  it("LLM-only intent 'opt_out' without an explicit opt-out phrase does not close the conversation", async () => {
+    const { llm, provider } = deps([
+      llmJson({ intent: "opt_out", reply_text: "Could you clarify what you mean by 'tomorrow morning works'?" }),
+    ]);
+    const result = await runAgentTurn({ llm }, {
+      state: initialAgentState("CUSTOMER_NOT_REACHABLE", "en"),
+      customerText: "tomorrow morning works",
+      pincodeChecker,
+    });
+    // The LLM was consulted (the explicit opt-out rule was not matched).
+    expect(provider.requests.length).toBe(1);
+    expect(result.state.optedOut).toBe(false);
+    expect(result.state.phase).not.toBe("closed_opted_out");
+    expect(result.outcome.action).not.toBe("opt_out");
+    expect(result.replyText).not.toMatch(/Understood\. You will not receive any more messages/);
+  });
+
   const abuses: Array<[string, string]> = [
     ["en", "You people are useless idiots, stop wasting my time"],
     ["en", "This is the worst company, go to hell"],
