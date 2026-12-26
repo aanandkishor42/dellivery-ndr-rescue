@@ -105,8 +105,8 @@ The Postgres integration tests run only when `TEST_DATABASE_URL` points to a dis
 ## Test logins / demo
 
 - **Ops console:** open `/ops` and sign in with username `ops` and password `Cchkixw8mlPQtIUs429O` (a demo-only password for sandbox data). It works only when `OPS_USERNAME`, `OPS_PASSWORD` and `OPS_SESSION_SECRET` are configured; otherwise `/ops` and `/api/ops/*` return 404.
-- **Customer demo:** open `/chat` and click "Start demo session". The server creates a sandbox tenant, lists open NDRs, and you can pick one to chat. No TMS key is exposed to the browser.
-- **Try this:** pick a `CUSTOMER_NOT_REACHABLE` NDR, write "Monday morning please", then "yes". The shipment gets exactly one reattempt; a second "yes" gets "already handled". Say STOP in another conversation: the customer is opted out and gets no further messages. In `/ops`, take over a conversation and watch the agent stay silent until you hand it back.
+- **Customer demo:** open `/chat` and click "Create demo session". The server creates a sandbox tenant, lists open NDRs, and you can pick one to chat. No TMS key is exposed to the browser.
+- **Try this:** pick a `CUSTOMER_NOT_REACHABLE` NDR, write "tomorrow morning please", then "yes". The shipment gets exactly one reattempt; a second "yes" gets "already handled". Say STOP in another conversation: the customer is opted out and gets no further messages. In `/ops`, take over a conversation and watch the agent stay silent until you hand it back.
 
 ## Feature status (mapped to the challenge requirements)
 
@@ -127,7 +127,7 @@ The Postgres integration tests run only when `TEST_DATABASE_URL` points to a dis
 
 ## Known limitations (honest)
 
-- **Contact-rate metric:** it counts only conversations whose NDR has an `attempted_at`; sandbox NDR dates are historical, so the demo value is indicative, not a live SLA clock.
+- **Contact-rate metric:** it is the share of all conversations started within 30 minutes of the NDR `attempted_at`; conversations without that date count as not within 30 minutes. Sandbox NDR dates are historical, so the demo value is indicative, not a live SLA clock.
 - **Replay depends on the weekday:** sample customers say "tomorrow" and Sundays are not bookable. The agent proposes the next valid day, but results can vary with the day the replay runs; use `--today` to pin the date. Scoring covers the final action only, not wording, and the sample customers are clean and scripted, so hidden tests may be harder.
 - **In-process locking and reminder worker:** safe for a single instance; running several instances would need a database lease or queue.
 - **Free-tier limits:** Render free tier cold-starts; the Gemini free quota can force fallbacks (templated replies and handover).
