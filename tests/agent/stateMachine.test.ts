@@ -538,4 +538,53 @@ describe("code-owned conversation state machine", () => {
     expect(third.outcome.action).toBe("hand_over");
     expect(third.state.handedOver).toBe(true);
   });
+
+  it("ADDRESS_ISSUE: an invalid seeded NDR address is not accepted via an on-file confirmation", async () => {
+    const { deps } = setup([
+      llmJson({ intent: "reattempt", extracted: { date: "2026-12-24", slot: "morning" }, reply_text: "ok" }),
+      llmJson({ intent: "other", reply_text: "ok" }),
+    ]);
+    // Seeded NDR address is incomplete (no landmark, no pincode).
+    const state = initialAgentState("ADDRESS_ISSUE", "en", {
+      line1: "12, Old Street",
+      city: "Bengaluru",
+    });
+    const first = await runAgentTurn(deps, turnInput({
+      state,
+      customerText: "file wala address sahi hai",
+    }));
+    // Date/slot are kept, but the invalid seeded address must not be confirmed on file:
+    // the agent asks for a corrected address instead.
+    expect(first.state.pendingAction).toBeNull();
+    expect(first.state.phase).toBe("collecting");
+    expect(first.state.collected).toMatchObject({ date: "2026-12-24", slot: "morning" });
+    expect(first.replyText).toContain("corrected address");
+    expect(first.replyText).not.toContain("reattempt confirm karoon");
+
+    // A short acknowledgement afterwards must not confirm a reattempt write.
+    const second = await runAgentTurn(deps, turnInput({ state: first.state, customerText: "Haan" }));
+    expect(second.outcome.action).not.toBe("reattempt");
+    expect(second.state.pendingAction).not.toBe("reattempt");
+  });
+
+  it("ADDRESS_ISSUE: a valid seeded NDR address is accepted via an on-file confirmation", async () => {
+    const { deps } = setup([
+      llmJson({ intent: "reattempt", extracted: { date: "2026-12-24", slot: "morning" }, reply_text: "ok" }),
+    ]);
+    const state = initialAgentState("ADDRESS_ISSUE", "en", {
+      line1: "12, Old Street",
+      landmark: "Old Temple",
+      city: "Bengaluru",
+      pincode: "560038",
+    });
+    const first = await runAgentTurn(deps, turnInput({
+      state,
+      customerText: "file wala address sahi hai",
+    }));
+    // The seeded address is complete and valid, so the on-file confirmation is accepted.
+    expect(first.state.pendingAction).toBe("reattempt");
+    expect(first.state.phase).toBe("awaiting_confirmation");
+    expect(first.outcome.status).toBe("awaiting_confirmation");
+    expect(first.replyText).toContain("Shall I confirm a delivery reattempt for 2026-12-24 (morning)");
+  });
 });

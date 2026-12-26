@@ -142,6 +142,11 @@ export function initialAgentState(
   };
 }
 
+// True when any address field is seeded from the NDR record on file.
+function hasSeededAddress(fields: CollectedFields): boolean {
+  return (["line1", "landmark", "city", "pincode"] as const).some((key) => Boolean(fields[key]));
+}
+
 // A rejected pincode allows up to MAX_PINCODE_RETRIES further attempts before any human handover.
 const MAX_PINCODE_RETRIES = 2;
 
@@ -464,9 +469,14 @@ export async function runAgentTurn(deps: AgentDeps, input: AgentTurnInput): Prom
       }
       next.askedFor = null;
       if (valid.ok && detectAddressOnFileConfirmation(customerText)) {
-        next.pendingAction = "reattempt";
-        next.phase = "awaiting_confirmation";
-        return finish(TEMPLATES[replyLanguage].reattemptConfirm(valid.date, valid.slot), "none", "awaiting_confirmation");
+        // An on-file confirmation is only acceptable if the seeded NDR address
+        // (when present) is complete and valid. If it is incomplete or invalid,
+        // ask for a corrected address instead of accepting the confirmation.
+        if (!hasSeededAddress(next.collected) || (await validateAddressFields(next.collected, pincodeChecker)).ok) {
+          next.pendingAction = "reattempt";
+          next.phase = "awaiting_confirmation";
+          return finish(TEMPLATES[replyLanguage].reattemptConfirm(valid.date, valid.slot), "none", "awaiting_confirmation");
+        }
       }
       next.pendingAction = null;
       next.phase = "collecting";
